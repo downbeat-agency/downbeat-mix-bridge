@@ -70,3 +70,36 @@ Gain belongs to the channel, not to one mix: changing it changes that input in e
 - Every phone gets the `changed` (`bus: null`), and every write is logged like any other.
 - Older bridges send no `preamp`/`preamps` and `capabilities.gain` is missing: hide the gain section.
 - Mixing Station paths: `ch.N.headamp.gain`, `ch.N.headamp.+48v`, `ch.N.preamp.trim` (confirmed on the Pink Wing). dLive is expected to use the same paths; until confirmed on Green, a dLive channel without them simply shows no gain.
+
+## Comms (talkback written out live)
+
+A second endpoint on the same bridge: `ws://<mac-mini>:8790/v1/comms`. Same discovery, same rig token. It carries a running log of what is said on the console inputs the rig is transcribing (mainly the MD's talkback), for production people. Bridges before 0.7.0 refuse the path (HTTP 400): the app then says Comms is not reachable on that rig. Mix is unaffected either way.
+
+The words come from a speech engine on the rig's Mac ([Coms Log](https://github.com/connorduckett/coms-log), local Whisper, no cloud). The bridge never touches audio: it tells the engine which Dante inputs to listen to and relays its lines. **Console input N is Dante Virtual Soundcard input N** (the rigs' Dante patch is one-to-one), so a channel is picked by its console number and named and colored by the console.
+
+### Device → bridge
+
+| type | fields | notes |
+| --- | --- | --- |
+| `hello` | `personId` (required), `name`, `token` | Must be first. |
+| `channels.set` | `inputs` (console input numbers) | The whole selection, for everyone on the rig. Anyone may send it. Unknown numbers are ignored; more than `maxChannels` is refused (`too_many`); refused with `console_offline` while the console is not connected. Saved on the rig (`comms.json` next to `config.json`). |
+| `note` | `text` | A typed line (up to 280 characters). Everyone gets it as a `line` of kind `note`. |
+
+### Bridge → device
+
+| type | fields | notes |
+| --- | --- | --- |
+| `welcome` | `protocol`, `bridgeVersion`, `session`, `rig`, `engine`, `maxChannels`, `inputs`, `channels`, `groups`, `lines` | `lines` is the recent log (up to 200). Replace local state with it; a reconnect gets a fresh one. |
+| `channels` | `inputs`, `channels`, `groups` | The selection changed, a channel was renamed on the desk, or the console came or went. |
+| `line` | `line`, `session` | One new line. `session` is the sender's session for a typed note (so a device can skip alerting on its own note). |
+| `talking` | `channels` (channel ids) | Inputs with someone talking right now; the line follows when they stop. |
+| `engine` | `engine` | The speech engine's state changed. |
+| `error` | `code`, `message` | `not_signed_in`, `unauthorized`, `bad_json`, `bad_message`, `too_many`, `console_offline`. |
+
+- `inputs[i]` is `{ ch, name, color }`: a console input a device may switch on. `ch` is the one-based console input number (not the zero-based Mix index). Only inputs 1 to 64 are offered (Dante Virtual Soundcard carries 64 at 48 kHz). Empty while the console is offline.
+- `channels[i]` is `{ id, name, color, error }`: an input being transcribed. `id` is the console input number as a string. `error` is the engine's problem with that input (for example `no audio yet`) or `null`.
+- `groups` is reserved (always `[]` today).
+- `line` is `{ id, ch, ts, dur, text, kind, author }`. `id` counts up on the bridge. `ch` is a channel `id`, or `note` for a typed line. `ts` is Unix seconds. `kind` is `voice` or `note`; `author` is set on notes.
+- `engine` is `{ state, message }` with `state` `ready`, `starting` (loading the speech model) or `failed` (`message` says why: Coms Log is not running, Dante Virtual Soundcard was not found, …).
+
+Lines appear when the person stops talking (the engine transcribes a whole utterance, up to 20 seconds). A line from an input that has been switched off is dropped. The log is kept in memory on the bridge (500 lines) and by Coms Log on the Mac (30 days, per day).

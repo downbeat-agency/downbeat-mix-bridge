@@ -40,5 +40,13 @@
   },
   "status": {
     "url": "https://checkin-production-441c6f38.up.railway.app/checkin"
+  },
+  "comms": {
+    "enabled": true,
+    "engineUrl": "http://127.0.0.1:8770",
+    "device": "dante virtual soundcard",
+    "maxChannels": 8,
+    "maxInput": 64,
+    "gateDb": -45
   }
 }

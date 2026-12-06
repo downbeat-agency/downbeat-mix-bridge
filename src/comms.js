@@ -1,0 +1,247 @@
+// Comms: the rig's talkback channels written out live for phones and iPads
+// (PROTOCOL.md → Comms). Devices connect on /v1/comms. The words come from a speech
+// engine on this Mac (commsEngine.js); this file decides which console inputs it
+// listens to, keeps the running log, and fans lines out to every device.
+//
+// - Anyone on the rig may choose the inputs (product decision); the choice is saved on
+//   the rig and is the same for everyone.
+// - Console input N is Dante input N on this Mac (the rigs' Dante patch is one-to-one).
+// - Names and colors always come from the console, never from the engine.
+import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+
+export const COMMS_PROTOCOL_VERSION = 1;
+const MAX_LINES = 500;
+const BACKLOG = 200;
+
+export class Comms {
+  /**
+   * @param engine  speech engine (ComsLogEngine or FakeCommsEngine)
+   * @param options.consoleInputs  () => [{ number, name, color }] from the console, [] while it is offline
+   */
+  constructor(engine, options = {}) {
+    this.engine = engine;
+    this.opts = {
+      rigName: options.rigName ?? 'Downbeat rig',
+      version: options.version ?? null,
+      sharedToken: options.sharedToken ?? null,
+      consoleInputs: options.consoleInputs ?? (() => []),
+      // Dante Virtual Soundcard carries 64 channels at 48 kHz.
+      maxInput: options.maxInput ?? 64,
+      maxChannels: options.maxChannels ?? 8,
+      storeFile: options.storeFile ?? null,
+      heartbeatMs: options.heartbeatMs ?? 10_000,
+      idleTimeoutMs: options.idleTimeoutMs ?? 35_000,
+      log: options.log ?? (() => {}),
+    };
+    this.sessions = new Map();
+    this.selected = []; // console input numbers, ascending
+    this.lines = [];
+    this.nextLineId = 1;
+    this.talking = [];
+    this.lastDeviceAt = 0;
+
+    engine.on('lines', (lines) => this.#onLines(lines));
+    engine.on('talking', (ids) => this.#onTalking(ids));
+    engine.on('state', () => this.#broadcast({ type: 'engine', engine: this.#engineWire() }));
+  }
+
+  async start() {
+    if (this.opts.storeFile) {
+      try {
+        const saved = JSON.parse(await readFile(this.opts.storeFile, 'utf8'));
+        if (Array.isArray(saved.inputs)) this.selected = this.#clean(saved.inputs);
+      } catch {
+        // First run: nothing chosen yet.
+      }
+    }
+    this.#pushToEngine();
+    this.engine.start();
+    this.heartbeatTimer = setInterval(() => this.#heartbeat(), this.opts.heartbeatMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  stop() {
+    clearInterval(this.heartbeatTimer);
+    this.engine.stop();
+    for (const s of this.sessions.values()) s.conn.close(1001, 'bridge stopping');
+  }
+
+  health() {
+    return {
+      engine: this.engine.status(),
+      inputs: this.selected,
+      devices: [...this.sessions.values()].filter((s) => s.personId).map((s) => ({ personId: s.personId, name: s.name })),
+      lines: this.lines.length,
+    };
+  }
+
+  /** True when no device is on Comms and none has been for `ms` (safe to update). */
+  isIdle(ms, now = Date.now()) {
+    return this.sessions.size === 0 && now - this.lastDeviceAt >= ms;
+  }
+
+  /** The console came back, dropped, or a channel was renamed: names and the offered list may have changed. */
+  consoleChanged() {
+    this.#pushToEngine();
+    this.#broadcast({ type: 'channels', ...this.#channelState() });
+  }
+
+  // --- devices -------------------------------------------------------------
+
+  addConnection(conn) {
+    const session = { id: randomUUID(), conn, personId: null, name: null };
+    this.sessions.set(session.id, session);
+    this.lastDeviceAt = Date.now();
+    conn.on('message', (text) => this.#onMessage(session, text));
+    conn.on('close', () => {
+      this.sessions.delete(session.id);
+      this.lastDeviceAt = Date.now();
+    });
+  }
+
+  #onMessage(session, text) {
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return this.#error(session, 'bad_json', 'Message was not valid JSON');
+    }
+    if (!msg || typeof msg.type !== 'string') return this.#error(session, 'bad_message', 'Missing type');
+    if (msg.type !== 'hello' && !session.personId) return this.#error(session, 'not_signed_in', 'Send hello first');
+    switch (msg.type) {
+      case 'hello':
+        return this.#hello(session, msg);
+      case 'channels.set':
+        return this.#setChannels(session, msg);
+      case 'note':
+        return this.#note(session, msg);
+      default:
+        return this.#error(session, 'bad_message', `Unknown type ${msg.type}`);
+    }
+  }
+
+  #hello(session, msg) {
+    if (this.opts.sharedToken && msg.token !== this.opts.sharedToken) {
+      this.#send(session, { type: 'error', code: 'unauthorized', message: 'Wrong rig token' });
+      return session.conn.close(4001, 'unauthorized');
+    }
+    if (typeof msg.personId !== 'string' || !msg.personId) return this.#error(session, 'bad_message', 'personId is required');
+    session.personId = msg.personId;
+    session.name = typeof msg.name === 'string' ? msg.name.slice(0, 80) : null;
+    this.#send(session, {
+      type: 'welcome',
+      protocol: COMMS_PROTOCOL_VERSION,
+      bridgeVersion: this.opts.version,
+      session: session.id,
+      rig: this.opts.rigName,
+      engine: this.#engineWire(),
+      maxChannels: this.opts.maxChannels,
+      ...this.#channelState(),
+      lines: this.lines.slice(-BACKLOG),
+    });
+    if (this.talking.length) this.#send(session, { type: 'talking', channels: this.talking });
+    this.opts.log(`comms: ${session.name ?? session.personId} joined`);
+  }
+
+  #setChannels(session, msg) {
+    if (!Array.isArray(msg.inputs)) return this.#error(session, 'bad_message', 'inputs must be a list of console input numbers');
+    const offered = new Set(this.#offered().map((i) => i.number));
+    if (offered.size === 0) return this.#error(session, 'console_offline', 'The console is not connected, so there are no channels to choose');
+    const next = this.#clean(msg.inputs).filter((n) => offered.has(n));
+    if (next.length > this.opts.maxChannels) return this.#error(session, 'too_many', `At most ${this.opts.maxChannels} channels can be on`);
+    this.selected = next;
+    this.opts.log(`comms: ${session.name ?? session.personId} set inputs to ${next.join(', ') || 'none'}`);
+    if (this.opts.storeFile) writeFile(this.opts.storeFile, JSON.stringify({ inputs: next }) + '\n').catch(() => {});
+    this.#pushToEngine();
+    this.#broadcast({ type: 'channels', ...this.#channelState() });
+  }
+
+  #note(session, msg) {
+    const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, 280) : '';
+    if (!text) return this.#error(session, 'bad_message', 'A note needs text');
+    const line = { id: this.nextLineId++, ch: 'note', ts: Date.now() / 1000, text, kind: 'note', author: session.name ?? 'Someone' };
+    this.#keep(line);
+    this.#broadcast({ type: 'line', line, session: session.id });
+  }
+
+  // --- engine --------------------------------------------------------------
+
+  #onLines(lines) {
+    const on = new Set(this.selected.map(String));
+    for (const l of lines) {
+      // A line from an input that has since been switched off is dropped.
+      if (!on.has(String(l.ch))) continue;
+      const line = { id: this.nextLineId++, ch: String(l.ch), ts: l.ts ?? Date.now() / 1000, dur: l.dur ?? null, text: l.text, kind: l.kind ?? 'voice' };
+      this.#keep(line);
+      this.#broadcast({ type: 'line', line });
+    }
+  }
+
+  #onTalking(ids) {
+    const on = new Set(this.selected.map(String));
+    this.talking = ids.map(String).filter((id) => on.has(id));
+    this.#broadcast({ type: 'talking', channels: this.talking });
+  }
+
+  #keep(line) {
+    this.lines.push(line);
+    if (this.lines.length > MAX_LINES) this.lines.splice(0, this.lines.length - MAX_LINES);
+  }
+
+  #pushToEngine() {
+    const names = new Map(this.#offered().map((i) => [i.number, i.name]));
+    this.engine.setChannels(this.selected.map((number) => ({ number, name: names.get(number) ?? '' })));
+  }
+
+  // --- wire ----------------------------------------------------------------
+
+  /** Console inputs a device may choose: named by the desk, within the Dante range. */
+  #offered() {
+    return this.opts.consoleInputs().filter((i) => Number.isInteger(i.number) && i.number >= 1 && i.number <= this.opts.maxInput);
+  }
+
+  #channelState() {
+    const offered = this.#offered();
+    const byNumber = new Map(offered.map((i) => [i.number, i]));
+    const errors = this.engine.status().channelErrors ?? {};
+    return {
+      inputs: offered.map((i) => ({ ch: i.number, name: i.name ?? '', color: i.color ?? null })),
+      channels: this.selected.map((number) => {
+        const input = byNumber.get(number);
+        return { id: String(number), name: input?.name || `Input ${number}`, color: input?.color ?? null, error: errors[String(number)] ?? null };
+      }),
+      groups: [],
+    };
+  }
+
+  #engineWire() {
+    const { state, message } = this.engine.status();
+    return { state, message: message ?? null };
+  }
+
+  #clean(list) {
+    return [...new Set(list.filter((n) => Number.isInteger(n) && n >= 1 && n <= this.opts.maxInput))].sort((a, b) => a - b);
+  }
+
+  #send(session, msg) {
+    session.conn.send(JSON.stringify(msg));
+  }
+
+  #broadcast(msg) {
+    const text = JSON.stringify(msg);
+    for (const s of this.sessions.values()) if (s.personId) s.conn.send(text);
+  }
+
+  #error(session, code, message) {
+    this.#send(session, { type: 'error', code, message });
+  }
+
+  #heartbeat() {
+    const now = Date.now();
+    for (const s of this.sessions.values()) {
+      if (now - s.conn.lastSeen > this.opts.idleTimeoutMs) s.conn.close(1001, 'idle');
+      else s.conn.ping();
+    }
+  }
+}
