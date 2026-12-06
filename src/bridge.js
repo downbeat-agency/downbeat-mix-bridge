@@ -38,6 +38,8 @@ export class Bridge {
       idleTimeoutMs: options.idleTimeoutMs ?? 35_000,
       maxClientBufferBytes: options.maxClientBufferBytes ?? 256 * 1024,
       onAudit: options.onAudit ?? (() => {}),
+      // Called when the console connects, drops, or its channel names/colors change (Comms follows them).
+      onConsoleLayout: options.onConsoleLayout ?? (() => {}),
       log: options.log ?? (() => {}),
     };
     this.sessions = new Map();
@@ -80,6 +82,14 @@ export class Bridge {
       pendingWrites: this.pending.size,
       stats: { ...this.stats },
     };
+  }
+
+  /** The console's input channels as people know them: [{ number, name, color }]. Empty while the console is offline. */
+  consoleInputs() {
+    if (!this.connected || !this.state) return [];
+    return this.state.channels
+      .filter((c) => c && (c.kind ?? 'input') === 'input')
+      .map((c) => ({ number: c.number ?? c.ch + 1, name: c.name ?? '', color: c.color ?? null }));
   }
 
   // --- phone connections -------------------------------------------------
@@ -249,6 +259,7 @@ export class Bridge {
         this.#send(s, { type: 'console', connected: false });
       }
     }
+    this.opts.onConsoleLayout();
   }
 
   #onConsoleChange({ bus, ch, field, value }) {
@@ -269,6 +280,7 @@ export class Bridge {
     for (const c of channels) this.state.channels[c.ch] = { ...this.state.channels[c.ch], ...c };
     for (const b of buses) this.state.buses[b.bus] = { ...this.state.buses[b.bus], ...b };
     for (const s of this.sessions.values()) if (s.personId) this.#send(s, { type: 'layout', channels, buses });
+    if (channels.length) this.opts.onConsoleLayout();
   }
 
   #flush() {

@@ -123,12 +123,18 @@ function frameHeader(opcode, len) {
   return h;
 }
 
-/** Attach WebSocket upgrade handling to an http.Server. */
+/** Attach WebSocket upgrade handling to an http.Server for one path. */
 export function attachWebSocket(httpServer, path, onConnection) {
+  attachWebSockets(httpServer, { [path]: onConnection });
+}
+
+/** Attach WebSocket upgrade handling for several paths: { '/v1/mix': onConnection, ... }. */
+export function attachWebSockets(httpServer, routes) {
   httpServer.on('upgrade', (req, socket) => {
     const url = new URL(req.url, 'http://bridge');
     const key = req.headers['sec-websocket-key'];
-    if (url.pathname !== path || !key || req.headers.upgrade?.toLowerCase() !== 'websocket') {
+    const onConnection = routes[url.pathname];
+    if (!onConnection || !key || req.headers.upgrade?.toLowerCase() !== 'websocket') {
       socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
       return;
     }

@@ -9,8 +9,10 @@ import { fileURLToPath } from 'node:url';
 import { Updater, confirmUpdate, lastUpdate } from './updater.js';
 import { advertTxt, localIPv4 } from './advert.js';
 import { StatusReporter } from './statusReport.js';
-import { attachWebSocket } from './wsServer.js';
+import { attachWebSockets } from './wsServer.js';
 import { Bridge } from './bridge.js';
+import { Comms } from './comms.js';
+import { ComsLogEngine, FakeCommsEngine } from './commsEngine.js';
 import { FakeDliveDriver } from './drivers/fakeDlive.js';
 import { MixingStationDriver } from './drivers/mixingStation.js';
 
@@ -42,18 +44,48 @@ const bridge = new Bridge(driver, {
   meterIntervalMs: config.meterIntervalMs ?? 100,
   log,
   onAudit: (entry) => appendFile(auditFile, JSON.stringify(entry) + '\n').catch(() => {}),
+  // Comms follows the console's names; a problem there must never disturb Mix.
+  onConsoleLayout: () => {
+    try {
+      comms?.consoleChanged();
+    } catch (err) {
+      log(`comms: ${err.message}`);
+    }
+  },
 });
+
+// Comms: talkback channels written out live (PROTOCOL.md → Comms). The words come from
+// Coms Log running on this Mac; without it Comms answers and says the engine is missing.
+const commsConfig = config.comms ?? {};
+const comms =
+  commsConfig.enabled === false
+    ? null
+    : new Comms(driverName === 'fake' ? new FakeCommsEngine() : new ComsLogEngine({ url: commsConfig.engineUrl, device: commsConfig.device, gateDb: commsConfig.gateDb, model: commsConfig.model, log }), {
+        rigName,
+        version,
+        sharedToken: config.sharedToken ?? null,
+        consoleInputs: () => bridge.consoleInputs(),
+        maxInput: commsConfig.maxInput,
+        maxChannels: commsConfig.maxChannels,
+        // Next to config.json on a rig, so the choice survives bridge updates.
+        storeFile: args.config ? join(dirname(args.config), 'comms.json') : null,
+        log,
+      });
 
 const server = createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify(bridge.health()));
+    return res.end(JSON.stringify({ ...bridge.health(), comms: comms?.health() ?? null }));
   }
   res.writeHead(404).end();
 });
-attachWebSocket(server, '/v1/mix', (conn) => bridge.addConnection(conn));
+attachWebSockets(server, {
+  '/v1/mix': (conn) => bridge.addConnection(conn),
+  ...(comms ? { '/v1/comms': (conn) => comms.addConnection(conn) } : {}),
+});
 
 bridge.start();
+await comms?.start();
 await driver.connect();
 server.listen(port, '0.0.0.0', () => log(`mix bridge ${version} for ${rigName} on :${port} (driver: ${driverName})`));
 
@@ -67,7 +99,7 @@ if (args.config && config.update?.enabled !== false) {
     currentVersion: version,
     installDir,
     config: config.update ?? {},
-    isIdle: () => bridge.isIdle(config.update?.idleMs ?? 10 * 60 * 1000),
+    isIdle: () => bridge.isIdle(config.update?.idleMs ?? 10 * 60 * 1000) && (comms?.isIdle(config.update?.idleMs ?? 10 * 60 * 1000) ?? true),
     log,
     // Stop the announcement before the launcher starts the new version, or it outlives this process.
     exit: (code) => {
@@ -106,6 +138,7 @@ const shutdown = async () => {
   advert?.kill();
   updater?.stop();
   bridge.stop();
+  comms?.stop();
   await driver.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();

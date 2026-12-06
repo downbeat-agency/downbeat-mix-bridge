@@ -1,0 +1,292 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { attachWebSockets } from '../src/wsServer.js';
+import { Bridge } from '../src/bridge.js';
+import { Comms } from '../src/comms.js';
+import { ComsLogEngine, FakeCommsEngine } from '../src/commsEngine.js';
+import { FakeDliveDriver } from '../src/drivers/fakeDlive.js';
+import { connectClient, sleep } from './helpers.js';
+
+async function startRig({ commsOptions = {} } = {}) {
+  const driver = new FakeDliveDriver({ writeLatencyMs: 1 });
+  const engine = new FakeCommsEngine({ paceMs: 0 });
+  let comms = null;
+  const bridge = new Bridge(driver, { onConsoleLayout: () => comms?.consoleChanged() });
+  comms = new Comms(engine, { rigName: 'Test rig', version: '9.9.9', consoleInputs: () => bridge.consoleInputs(), ...commsOptions });
+  const server = createServer();
+  attachWebSockets(server, { '/v1/mix': (c) => bridge.addConnection(c), '/v1/comms': (c) => comms.addConnection(c) });
+  bridge.start();
+  await comms.start();
+  await driver.connect();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `ws://127.0.0.1:${server.address().port}`;
+  const clients = [];
+  return {
+    base,
+    bridge,
+    comms,
+    driver,
+    engine,
+    async device(hello = { personId: 'p1', name: 'Pat' }) {
+      const c = await connectClient(`${base}/v1/comms`);
+      clients.push(c);
+      c.send({ type: 'hello', ...hello });
+      c.welcome = await c.next('welcome');
+      return c;
+    },
+    async close() {
+      for (const c of clients) c.close();
+      bridge.stop();
+      comms.stop();
+      await driver.close();
+      await new Promise((r) => server.close(r));
+    },
+  };
+}
+
+test('a device joins Comms and is offered the console inputs', async () => {
+  const rig = await startRig();
+  try {
+    const d = await rig.device();
+    assert.equal(d.welcome.protocol, 1);
+    assert.equal(d.welcome.rig, 'Test rig');
+    assert.equal(d.welcome.bridgeVersion, '9.9.9');
+    assert.deepEqual(d.welcome.engine, { state: 'ready', message: null });
+    assert.equal(d.welcome.maxChannels, 8);
+    assert.equal(d.welcome.inputs.length, 64);
+    assert.deepEqual(d.welcome.inputs[14], { ch: 15, name: 'MC', color: 'blue' });
+    assert.deepEqual(d.welcome.channels, []);
+    assert.deepEqual(d.welcome.lines, []);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('anyone can choose the inputs; everyone sees the change and its lines', async () => {
+  const rig = await startRig();
+  try {
+    const a = await rig.device({ personId: 'a', name: 'Ana' });
+    const b = await rig.device({ personId: 'b', name: 'Ben' });
+    a.send({ type: 'channels.set', inputs: [15, 12, 15] });
+    for (const d of [a, b]) {
+      const m = await d.next('channels');
+      assert.deepEqual(m.channels.map((c) => [c.id, c.name, c.color]), [['12', 'Sax', 'white'], ['15', 'MC', 'blue']]);
+    }
+    assert.deepEqual(rig.engine.wanted, [12, 15]);
+
+    rig.engine.emit('talking', ['15', '3']);
+    assert.deepEqual((await b.next('talking')).channels, ['15'], 'only inputs that are on');
+
+    rig.engine.say(15, 'Sax, take the solo');
+    rig.engine.say(3, 'not switched on');
+    const line = (await b.next('line')).line;
+    assert.equal(line.ch, '15');
+    assert.equal(line.text, 'Sax, take the solo');
+    assert.equal(line.kind, 'voice');
+    await sleep(50);
+    assert.equal(rig.comms.lines.length, 1, 'a line from an input that is off is dropped');
+
+    // A device that joins later gets the log so far.
+    const late = await rig.device({ personId: 'c' });
+    assert.equal(late.welcome.lines.length, 1);
+    assert.deepEqual(late.welcome.channels.map((c) => c.id), ['12', '15']);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('a typed note reaches everyone with its author and sender session', async () => {
+  const rig = await startRig();
+  try {
+    const a = await rig.device({ personId: 'a', name: 'Ana' });
+    const b = await rig.device({ personId: 'b', name: 'Ben' });
+    a.send({ type: 'note', text: '  More click please  ' });
+    const m = await b.next('line');
+    assert.equal(m.line.kind, 'note');
+    assert.equal(m.line.text, 'More click please');
+    assert.equal(m.line.author, 'Ana');
+    assert.equal(m.session, a.welcome.session);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('the rig code, the channel limit and unknown inputs are enforced', async () => {
+  const rig = await startRig({ commsOptions: { sharedToken: 'green', maxChannels: 2 } });
+  try {
+    const stranger = await connectClient(`${rig.base}/v1/comms`);
+    stranger.send({ type: 'hello', personId: 'x' });
+    assert.equal((await stranger.next('error')).code, 'unauthorized');
+
+    const d = await rig.device({ personId: 'a', token: 'green' });
+    d.send({ type: 'channels.set', inputs: [1, 2, 3] });
+    assert.equal((await d.next('error')).code, 'too_many');
+    d.send({ type: 'channels.set', inputs: [2, 999, 0, 'x'] });
+    assert.deepEqual((await d.next('channels')).channels.map((c) => c.id), ['2']);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('a rename on the desk reaches Comms, and the choice survives a restart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'comms-'));
+  const storeFile = join(dir, 'comms.json');
+  try {
+    let rig = await startRig({ commsOptions: { storeFile } });
+    const d = await rig.device();
+    d.send({ type: 'channels.set', inputs: [15] });
+    await d.next('channels');
+    rig.driver.emit('layout', { channels: [{ ch: 14, name: 'MD TB' }] });
+    assert.equal((await d.next('channels')).channels[0].name, 'MD TB');
+    await sleep(50);
+    assert.deepEqual(JSON.parse(await readFile(storeFile, 'utf8')), { inputs: [15] });
+    await rig.close();
+
+    rig = await startRig({ commsOptions: { storeFile } });
+    const again = await rig.device();
+    assert.deepEqual(again.welcome.channels.map((c) => c.id), ['15']);
+    assert.deepEqual(rig.engine.wanted, [15]);
+    await rig.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the mix endpoint still works next to Comms, and other paths are refused', async () => {
+  const rig = await startRig();
+  try {
+    const phone = await connectClient(`${rig.base}/v1/mix`);
+    phone.send({ type: 'hello', personId: 'p', bus: 0 });
+    assert.equal((await phone.next('welcome')).rig, 'Downbeat rig');
+    phone.close();
+    await assert.rejects(connectClient(`${rig.base}/v1/nope`));
+  } finally {
+    await rig.close();
+  }
+});
+
+// --- the Coms Log client ------------------------------------------------------
+
+/** A pretend Coms Log web API (the parts the bridge uses). */
+async function startComsLog({ devices = [{ key: 'Dante Virtual Soundcard|Core Audio', name: 'Dante Virtual Soundcard', hostapi: 'Core Audio', inputs: 64 }] } = {}) {
+  const fake = { token: 'tok-1', seq: 0, items: [], channels: [], settings: { prompt: 'old', model: 'base.en' }, engine: { state: 'ready', error: null }, levels: {}, posts: [], devices };
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://x');
+    const json = (body, code = 200) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method === 'GET' && url.pathname === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      return res.end(`<script>window.BOOT=${JSON.stringify({ token: fake.token, version: '0.2.2', local: true })};</script>`);
+    }
+    if (url.pathname === '/api/state') return json({ channels: fake.channels, settings: fake.settings });
+    if (url.pathname === '/api/devices') return json({ devices: fake.devices, error: null });
+    if (url.pathname === '/api/feed') {
+      const since = Number(url.searchParams.get('since') ?? 0);
+      return json({ items: fake.items.filter((i) => i.seq > since), seq: fake.seq, levels: fake.levels, engine: fake.engine });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/settings') {
+      if (req.headers['x-comslog-token'] !== fake.token) return json({ error: 'no' }, 403);
+      let body = '';
+      req.on('data', (c) => (body += c));
+      return req.on('end', () => {
+        const b = JSON.parse(body);
+        fake.posts.push(b);
+        if (b.channels) fake.channels = b.channels;
+        Object.assign(fake.settings, Object.fromEntries(Object.entries(b).filter(([k]) => k !== 'channels')));
+        json({ ok: true });
+      });
+    }
+    json({ error: 'not found' }, 404);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  fake.url = `http://127.0.0.1:${server.address().port}`;
+  fake.say = (ch, text, kind = 'voice') => fake.items.push({ seq: ++fake.seq, ch: String(ch), ts: 1_800_000_000 + fake.seq, dur: 1.5, text, kind });
+  fake.close = () => new Promise((r) => server.close(r));
+  return fake;
+}
+
+async function until(check, ms = 2000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (check()) return;
+    await sleep(15);
+  }
+  assert.fail('timed out waiting');
+}
+
+test('the engine client points Coms Log at the Dante inputs and relays its lines', async () => {
+  const cl = await startComsLog();
+  const engine = new ComsLogEngine({ url: cl.url, pollMs: 20, retryMs: 20 });
+  const lines = [];
+  const talking = [];
+  engine.on('lines', (l) => lines.push(...l));
+  engine.on('talking', (t) => talking.push(t));
+  try {
+    cl.say(33, 'said before the bridge started');
+    engine.setChannels([{ number: 33, name: 'MD TB' }, { number: 36, name: 'Prod.TB' }]);
+    engine.start();
+    await until(() => cl.channels.length === 2);
+    assert.deepEqual(
+      cl.channels.map((c) => [c.id, c.name, c.device, c.channel, c.enabled]),
+      [['33', 'MD TB', 'Dante Virtual Soundcard|Core Audio', 33, true], ['36', 'Prod.TB', 'Dante Virtual Soundcard|Core Audio', 36, true]],
+    );
+    assert.match(cl.settings.prompt, /music director/);
+    await until(() => engine.status().state === 'ready');
+    await until(() => lines.length === 1);
+
+    cl.levels = { 33: { level: -20, speaking: true, error: null }, 36: { level: -70, speaking: false, error: 'no audio yet' } };
+    await until(() => talking.at(-1)?.join() === '33');
+    assert.deepEqual(engine.status().channelErrors, { 36: 'no audio yet' });
+
+    cl.say(33, ' Sax, take the solo ');
+    cl.say('ch-abc', 'a channel someone made by hand in Coms Log');
+    await until(() => lines.length === 2);
+    assert.deepEqual(lines[1], { ch: '33', ts: 1_800_000_002, dur: 1.5, text: 'Sax, take the solo', kind: 'voice' });
+
+    // Nothing is posted again while Coms Log already matches.
+    const posts = cl.posts.length;
+    await sleep(120);
+    assert.equal(cl.posts.length, posts);
+
+    // Coms Log restarted: new token, count starts over. The bridge signs in again and keeps relaying.
+    cl.token = 'tok-2';
+    cl.seq = 0;
+    cl.items = [];
+    cl.channels = [];
+    engine.setChannels([{ number: 33, name: 'MD TB' }]);
+    await until(() => cl.channels.length === 1);
+    cl.say(33, 'after the restart');
+    await until(() => lines.at(-1)?.text === 'after the restart');
+  } finally {
+    engine.stop();
+    await cl.close();
+  }
+});
+
+test('the engine client says plainly when Dante or Coms Log is missing', async () => {
+  const cl = await startComsLog({ devices: [{ key: 'MacBook Mic|Core Audio', name: 'MacBook Pro Microphone', hostapi: 'Core Audio', inputs: 1 }] });
+  const engine = new ComsLogEngine({ url: cl.url, pollMs: 20, retryMs: 20 });
+  try {
+    engine.setChannels([{ number: 33, name: 'MD TB' }]);
+    engine.start();
+    await until(() => /Dante Virtual Soundcard was not found/.test(engine.status().message ?? ''));
+    assert.equal(engine.status().state, 'failed');
+    assert.equal(cl.channels.length, 0, 'never points Coms Log at some other microphone');
+  } finally {
+    engine.stop();
+    await cl.close();
+  }
+  const gone = new ComsLogEngine({ url: cl.url, pollMs: 20, retryMs: 20 });
+  try {
+    gone.start();
+    await until(() => /not running/.test(gone.status().message ?? ''));
+  } finally {
+    gone.stop();
+  }
+});
