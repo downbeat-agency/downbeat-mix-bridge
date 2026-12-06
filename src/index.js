@@ -44,7 +44,14 @@ const bridge = new Bridge(driver, {
   meterIntervalMs: config.meterIntervalMs ?? 100,
   log,
   onAudit: (entry) => appendFile(auditFile, JSON.stringify(entry) + '\n').catch(() => {}),
-  onConsoleLayout: () => comms?.consoleChanged(),
+  // Comms follows the console's names; a problem there must never disturb Mix.
+  onConsoleLayout: () => {
+    try {
+      comms?.consoleChanged();
+    } catch (err) {
+      log(`comms: ${err.message}`);
+    }
+  },
 });
 
 // Comms: talkback channels written out live (PROTOCOL.md → Comms). The words come from
