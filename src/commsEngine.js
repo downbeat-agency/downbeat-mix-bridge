@@ -23,6 +23,8 @@ export class ComsLogEngine extends EventEmitter {
     this.retryMs = options.retryMs ?? Math.max(this.pollMs, 5000);
     this.fetch = options.fetch ?? globalThis.fetch;
     this.log = options.log ?? (() => {});
+    // Says why the engine is not there yet (installing, starting…), when something on this Mac knows.
+    this.absentMessage = options.absentMessage ?? (() => null);
     this.token = null;
     this.seq = 0;
     this.wanted = []; // [{ number, name }]
@@ -68,7 +70,7 @@ export class ComsLogEngine extends EventEmitter {
       this.applied = null;
       this.#setTalking([]);
       const refused = err?.cause?.code === 'ECONNREFUSED' || /fetch failed|ECONNREFUSED/i.test(String(err?.message));
-      this.#setState('failed', refused ? 'Coms Log is not running on the rig’s Mac' : `Coms Log: ${err.message}`);
+      this.#setState('failed', refused ? (this.absentMessage() ?? 'Coms Log is not running on the rig’s Mac') : `Coms Log: ${err.message}`);
     } finally {
       this.busy = false;
     }
