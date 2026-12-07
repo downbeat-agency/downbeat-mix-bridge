@@ -12,6 +12,11 @@ import { hostname } from 'node:os';
 export const DEFAULT_STATUS_CONFIG = {
   url: 'https://checkin-production-441c6f38.up.railway.app/checkin',
   timeoutMs: 20 * 1000,
+  // Comms changed (engine came up, channels chosen): check in again after this long,
+  // so the page shows it without waiting for the next update check.
+  changeDelayMs: 45 * 1000,
+  // At most this many of those extra check-ins an hour.
+  changesPerHour: 6,
 };
 
 /** Updater result -> the status shown on the rig table. */
@@ -68,13 +73,33 @@ export class StatusReporter {
       lastUpdate,
       console: { connected: Boolean(h.console?.connected), name: h.console?.name ?? null, model: h.console?.model ?? null },
       phones: Array.isArray(h.phones) ? h.phones.length : 0,
+      comms: h.comms ?? null,
       uptimeSeconds: Math.max(0, Math.round((this.now() - this.startedAt) / 1000)),
       host: hostname(),
     };
   }
 
+  /**
+   * Something on the rig changed (Comms): send the last check-in again soon with the new
+   * state. Several changes close together make one check-in. Does nothing before the first
+   * update check (that one is two minutes after start and carries the state anyway).
+   */
+  changed() {
+    if (!this.enabled || !this.last || this.changeTimer) return;
+    const t = this.now();
+    this.changeTimes = (this.changeTimes ?? []).filter((x) => t - x < 3600_000);
+    if (this.changeTimes.length >= this.cfg.changesPerHour) return;
+    this.changeTimes.push(t);
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = null;
+      this.report(this.last.result, this.last.lastUpdate);
+    }, this.cfg.changeDelayMs);
+    this.changeTimer.unref?.();
+  }
+
   /** Posts this rig's check-in. Never throws; returns what happened. */
   async report(result, lastUpdate = null) {
+    this.last = { result, lastUpdate };
     if (!this.enabled) return { action: 'disabled' };
     try {
       const res = await this.fetchImpl(this.cfg.url, {
