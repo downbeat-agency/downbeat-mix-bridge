@@ -13,6 +13,7 @@ import { attachWebSockets } from './wsServer.js';
 import { Bridge } from './bridge.js';
 import { Comms } from './comms.js';
 import { ComsLogEngine, FakeCommsEngine } from './commsEngine.js';
+import { CommsRunner } from './commsRunner.js';
 import { FakeDliveDriver } from './drivers/fakeDlive.js';
 import { MixingStationDriver } from './drivers/mixingStation.js';
 
@@ -57,10 +58,15 @@ const bridge = new Bridge(driver, {
 // Comms: talkback channels written out live (PROTOCOL.md → Comms). The words come from
 // Coms Log running on this Mac; without it Comms answers and says the engine is missing.
 const commsConfig = config.comms ?? {};
+// On an installed rig the bridge also installs and runs the engine (commsRunner.js).
+const commsRunner =
+  commsConfig.enabled !== false && driverName !== 'fake' && args.config && commsConfig.installEngine !== false
+    ? new CommsRunner({ installDir, engineUrl: commsConfig.engineUrl, log })
+    : null;
 const comms =
   commsConfig.enabled === false
     ? null
-    : new Comms(driverName === 'fake' ? new FakeCommsEngine() : new ComsLogEngine({ url: commsConfig.engineUrl, device: commsConfig.device, gateDb: commsConfig.gateDb, model: commsConfig.model, log }), {
+    : new Comms(driverName === 'fake' ? new FakeCommsEngine() : new ComsLogEngine({ url: commsConfig.engineUrl, device: commsConfig.device, gateDb: commsConfig.gateDb, model: commsConfig.model, absentMessage: () => commsRunner?.absentMessage() ?? null, log }), {
         rigName,
         version,
         sharedToken: config.sharedToken ?? null,
@@ -75,7 +81,7 @@ const comms =
 const server = createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify({ ...bridge.health(), comms: comms?.health() ?? null }));
+    return res.end(JSON.stringify({ ...bridge.health(), comms: comms ? { ...comms.health(), runner: commsRunner?.status() ?? null } : null }));
   }
   res.writeHead(404).end();
 });
@@ -86,6 +92,7 @@ attachWebSockets(server, {
 
 bridge.start();
 await comms?.start();
+commsRunner?.start();
 await driver.connect();
 server.listen(port, '0.0.0.0', () => log(`mix bridge ${version} for ${rigName} on :${port} (driver: ${driverName})`));
 
@@ -139,6 +146,7 @@ const shutdown = async () => {
   updater?.stop();
   bridge.stop();
   comms?.stop();
+  commsRunner?.stop();
   await driver.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();
