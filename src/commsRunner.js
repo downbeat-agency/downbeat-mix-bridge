@@ -15,11 +15,14 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-/** The engine build rigs run. `sha256` null means no build is pinned yet: nothing is installed. */
+/**
+ * The engine build rigs run: built by our fork's own GitHub Actions from upstream Coms Log 0.2.2,
+ * unchanged. `sha256` is the checksum GitHub reports for that file; null would mean nothing is installed.
+ */
 export const ENGINE_RELEASE = {
   version: '0.2.2-downbeat.1',
   url: 'https://github.com/downbeat-agency/coms-log/releases/download/v0.2.2-downbeat.1/ComsLog-0.2.2-macos-arm64.zip',
-  sha256: null,
+  sha256: '1b62ac3b410e9549024bedd83dd9b8d2458f16b23f72d75588bd8ea09e8395df',
 };
 
 const APP = 'Coms Log.app';

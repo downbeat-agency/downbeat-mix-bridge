@@ -89,18 +89,21 @@ talkback mics → console → Dante → Dante Virtual Soundcard (this Mac) → C
 
 The bridge does not listen to audio. [Coms Log](https://github.com/connorduckett/coms-log) (free, MIT, runs Whisper on the Mac, nothing goes to the internet) does, and the bridge drives it over its local web page on `127.0.0.1:8770`: it sets which Dante inputs Coms Log listens to and reads the lines it writes.
 
-One-time setup on a rig Mac Mini (the bridge update itself is automatic):
+From 0.7.1 the bridge installs and runs Coms Log by itself (`src/commsRunner.js`): it downloads our fork's build ([downbeat-agency/coms-log](https://github.com/downbeat-agency/coms-log), release `v0.2.2-downbeat.1`), unpacks it under `~/DownbeatMix/comslog/` only if its SHA-256 matches the one pinned in the bridge, starts it in the background and starts it again if it stops. The first start also downloads the speech model (about 145 MB), so a rig needs internet once (the warehouse). A new engine version ships as a bridge release that changes the pin.
 
-1. Download the macOS zip from Coms Log's Releases page, move **Coms Log** to Applications, right-click → **Open** the first time (it is not notarized), and click **Allow** when macOS asks for the microphone. That permission is what lets it hear Dante Virtual Soundcard.
-2. Leave it running, and add it to System Settings → General → Login Items so it starts with the Mac. The first start downloads the speech model (about 145 MB), so do this at the warehouse.
-3. In the Downbeat app: an event → Comms → the bell → **Channels**, and switch on the talkback channels (for example MD TB). Anyone can do this, and it applies to everyone on the rig.
+One-time on each rig Mac Mini:
+
+1. **Click Allow when macOS asks for the microphone.** That permission is what lets the engine hear Dante Virtual Soundcard, and only a person at the Mac can give it. (Not seen on a rig yet: the prompt may name "node" or "Coms Log".)
+2. In the Downbeat app: an event → Comms → the bell → **Channels**, and switch on the talkback channels (for example MD TB). Anyone can do this, and it applies to everyone on the rig.
+
+A copy of Coms Log that someone opened by hand is left alone and used as is. `"comms": { "installEngine": false }` in `config.json` stops the bridge installing its own.
 
 Things to know:
 
 - **Console input N must be Dante Virtual Soundcard input N.** The bridge picks the Dante input by the console's channel number. Only inputs 1 to 64 are offered.
 - The bridge owns Coms Log's channel list. Channels added by hand in Coms Log are replaced by what was chosen in the app; a gate level tuned in Coms Log for an input is kept.
 - If the transcript falls behind or misses quiet talkers, open Coms Log on the Mac and adjust that channel's **Gate**, or pick another speech model there (or set `comms.model` in `config.json`).
-- `curl http://localhost:8790/health` shows `comms.engine` (`ready`, or why not: "Coms Log is not running on the rig's Mac", "Dante Virtual Soundcard was not found…") and any per-input problem such as `no audio yet`.
+- `curl http://localhost:8790/health` shows `comms.runner` (`installing`, `running`, `external` for a hand-run copy, or why it is waiting) and `comms.engine` (`ready`, or why not: "Coms Log is not running on the rig's Mac", "Dante Virtual Soundcard was not found…") and any per-input problem such as `no audio yet`.
 - `config.json` → `"comms": { "enabled": false }` turns the endpoint off on a rig. Other keys: `engineUrl`, `device` (text matched against the audio device name), `maxChannels` (8), `maxInput` (64), `gateDb` (-45).
 - **Not seen on a rig yet:** everything above is tested against a pretend Coms Log and a pretend console. At the first rig, check `/health`, that macOS asked for the microphone, and that a spoken line on the MD talkback shows up in the app.
 
@@ -114,6 +117,7 @@ Things to know:
 | `src/wsServer.js` | Zero-dependency WebSocket server |
 | `src/comms.js` | Comms: devices on `/v1/comms`, the chosen inputs, the running log |
 | `src/commsEngine.js` | Drives Coms Log on this Mac (which Dante inputs to hear) and reads its lines; also a pretend engine |
+| `src/commsRunner.js` | Installs the pinned Coms Log build and keeps it running |
 | `src/drivers/mixingStation.js` | Talks to Mixing Station's local API (paths confirmed on the Green rig) |
 | `src/drivers/fakeDlive.js` | Pretend dLive for development, tests and load tests |
 | `scripts/ms-probe.js` | Dumps Mixing Station API state (`--port 8091`) |
