@@ -11,6 +11,10 @@ const TOKEN_RE = /"token"\s*:\s*"([^"]+)"/;
 const PROMPT = 'Talkback at a live music event. The music director calls cues, song names and solos to the band and the sound crew.';
 
 /** Events: 'state' ({ state: 'ready'|'starting'|'failed', message }), 'lines' ([{ ch, ts, dur, text, kind }]), 'talking' ([channel ids]). */
+// Coms Log reports -90 dB for an input with no signal at all.
+const SILENCE_DB = -89.9;
+export const NO_SIGNAL = 'No signal at all. On the rig’s Mac, allow the microphone for Coms Log (System Settings, Privacy & Security, Microphone) and check the Dante patch';
+
 export class ComsLogEngine extends EventEmitter {
   constructor(options = {}) {
     super();
@@ -20,6 +24,7 @@ export class ComsLogEngine extends EventEmitter {
     this.gateDb = options.gateDb ?? -45;
     this.model = options.model ?? null;
     this.pollMs = options.pollMs ?? 400;
+    this.deadAfterMs = options.deadAfterMs ?? 30 * 1000;
     this.retryMs = options.retryMs ?? Math.max(this.pollMs, 5000);
     this.fetch = options.fetch ?? globalThis.fetch;
     this.log = options.log ?? (() => {});
@@ -156,6 +161,15 @@ export class ComsLogEngine extends EventEmitter {
 
     const levels = feed.levels ?? {};
     this.channelErrors = Object.fromEntries(Object.entries(levels).filter(([, v]) => v?.error).map(([k, v]) => [k, v.error]));
+    // Every input flat on the floor for a while is not a quiet room (a live input has some
+    // noise): the Mac is giving the engine no audio at all. Say so instead of failing silently.
+    const read = Object.entries(levels).filter(([, v]) => typeof v?.level === 'number');
+    const dead = read.length > 0 && read.every(([, v]) => v.level <= SILENCE_DB);
+    if (!dead) this.deadSince = null;
+    else this.deadSince ??= Date.now();
+    if (dead && Date.now() - this.deadSince >= this.deadAfterMs) {
+      for (const [k] of read) this.channelErrors[k] ??= NO_SIGNAL;
+    }
     this.#setTalking(Object.entries(levels).filter(([, v]) => v?.speaking).map(([k]) => k));
 
     const engine = feed.engine ?? {};
