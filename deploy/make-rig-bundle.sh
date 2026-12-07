@@ -7,7 +7,7 @@ OUT="${1:-$PWD}"
 WORK="$(mktemp -d)"
 mkdir -p "$WORK/DownbeatMixBridge"
 cp -R "$ROOT" "$WORK/DownbeatMixBridge/mix-bridge"
-rm -rf "$WORK/DownbeatMixBridge/mix-bridge/"{test,logs,dist,.git,.github,node_modules}
+rm -rf "$WORK/DownbeatMixBridge/mix-bridge/"{test,logs,dist,.git,.github,node_modules,rig-startup}
 cp "$ROOT/deploy/install.sh" "$ROOT/deploy/install.command" "$WORK/DownbeatMixBridge/"
 chmod +x "$WORK/DownbeatMixBridge/install.sh" "$WORK/DownbeatMixBridge/install.command"
 tar -czf "$OUT/DownbeatMixBridge.tar.gz" -C "$WORK" DownbeatMixBridge
