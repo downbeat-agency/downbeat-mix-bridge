@@ -55,6 +55,9 @@ const bridge = new Bridge(driver, {
   },
 });
 
+// Rig status check-in (set up with the updater below).
+let reporter = null;
+
 // Comms: talkback channels written out live (PROTOCOL.md → Comms). The words come from
 // Coms Log running on this Mac; without it Comms answers and says the engine is missing.
 const commsConfig = config.comms ?? {};
@@ -73,6 +76,8 @@ const comms =
         consoleInputs: () => bridge.consoleInputs(),
         maxInput: commsConfig.maxInput,
         maxChannels: commsConfig.maxChannels,
+        engineVersion: () => commsRunner?.status().version ?? null,
+        onChange: () => reporter?.changed(),
         // Next to config.json on a rig, so the choice survives bridge updates.
         storeFile: args.config ? join(dirname(args.config), 'comms.json') : null,
         log,
@@ -100,7 +105,10 @@ server.listen(port, '0.0.0.0', () => log(`mix bridge ${version} for ${rigName} o
 let updater = null;
 if (args.config && config.update?.enabled !== false) {
   // Rig status check-in after every update check (no secret; see statusReport.js).
-  const reporter = new StatusReporter({ rigName, version, health: () => bridge.health(), log, config: config.status ?? {} });
+  reporter = new StatusReporter({
+    rigName, version, log, config: config.status ?? {},
+    health: () => ({ ...bridge.health(), comms: comms ? comms.summary() : { state: 'off' } }),
+  });
   if (!reporter.enabled) log('rig status check-in off (status.url is null in config.json)');
   updater = new Updater({
     currentVersion: version,

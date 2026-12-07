@@ -33,6 +33,9 @@ export class Comms {
       heartbeatMs: options.heartbeatMs ?? 10_000,
       idleTimeoutMs: options.idleTimeoutMs ?? 35_000,
       log: options.log ?? (() => {}),
+      // Rig status page: the engine build this rig runs, and a nudge when Comms changes.
+      engineVersion: options.engineVersion ?? null,
+      onChange: options.onChange ?? null,
     };
     this.sessions = new Map();
     this.selected = []; // console input numbers, ascending
@@ -43,7 +46,10 @@ export class Comms {
 
     engine.on('lines', (lines) => this.#onLines(lines));
     engine.on('talking', (ids) => this.#onTalking(ids));
-    engine.on('state', () => this.#broadcast({ type: 'engine', engine: this.#engineWire() }));
+    engine.on('state', () => {
+      this.#broadcast({ type: 'engine', engine: this.#engineWire() });
+      this.#changed();
+    });
   }
 
   async start() {
@@ -76,6 +82,30 @@ export class Comms {
     };
   }
 
+  /** For the rig status page: is the engine up, and which console inputs it writes out. */
+  summary() {
+    const { state, message } = this.engine.status();
+    return {
+      state: ['ready', 'starting'].includes(state) ? state : 'failed',
+      message: message ?? null,
+      engineVersion: this.opts.engineVersion?.() ?? null,
+      channels: this.#channelState().channels.map((c) => ({ input: Number(c.id), name: c.name, error: c.error })),
+      lines: this.lines.length,
+    };
+  }
+
+  // Tells the rig status check-in when the engine or the chosen channels change
+  // (not on every line, and not on a per-channel error coming and going).
+  #changed() {
+    const s = this.summary();
+    const key = JSON.stringify([s.state, s.message, s.channels.map((c) => [c.input, c.name])]);
+    if (key === this.summaryKey) return;
+    this.summaryKey = key;
+    try {
+      this.opts.onChange?.();
+    } catch { /* the status page must never disturb Comms */ }
+  }
+
   /** True when no device is on Comms and none has been for `ms` (safe to update). */
   isIdle(ms, now = Date.now()) {
     return this.sessions.size === 0 && now - this.lastDeviceAt >= ms;
@@ -85,6 +115,7 @@ export class Comms {
   consoleChanged() {
     this.#pushToEngine();
     this.#broadcast({ type: 'channels', ...this.#channelState() });
+    this.#changed();
   }
 
   // --- devices -------------------------------------------------------------
@@ -155,6 +186,7 @@ export class Comms {
     if (this.opts.storeFile) writeFile(this.opts.storeFile, JSON.stringify({ inputs: next }) + '\n').catch(() => {});
     this.#pushToEngine();
     this.#broadcast({ type: 'channels', ...this.#channelState() });
+    this.#changed();
   }
 
   #note(session, msg) {

@@ -290,3 +290,27 @@ test('the engine client says plainly when Dante or Coms Log is missing', async (
     gone.stop();
   }
 });
+
+test('the rig status summary follows the engine and the chosen inputs, and says when they change', async () => {
+  let changes = 0;
+  const rig = await startRig({ commsOptions: { engineVersion: () => '0.2.2-downbeat.1', onChange: () => changes++ } });
+  try {
+    const a = await rig.device({ personId: 'a', name: 'Ana' });
+    const before = changes;
+    a.send({ type: 'channels.set', inputs: [12, 15] });
+    await a.next('channels');
+    assert.equal(changes, before + 1);
+    const s = rig.comms.summary();
+    assert.equal(s.state, rig.engine.status().state);
+    assert.equal(s.engineVersion, '0.2.2-downbeat.1');
+    assert.deepEqual(s.channels, [{ input: 12, name: 'Sax', error: null }, { input: 15, name: 'MC', error: null }]);
+
+    // A line landing is not a change worth a check-in.
+    rig.engine.say(15, 'Sax, take the solo');
+    await a.next('line');
+    assert.equal(changes, before + 1);
+    assert.equal(rig.comms.summary().lines, 1);
+  } finally {
+    await rig.close();
+  }
+});

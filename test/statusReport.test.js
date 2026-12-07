@@ -79,3 +79,32 @@ test('a failed update check is reported with its message', async () => {
   const b = calls[0].body;
   assert.deepEqual([b.update.status, b.update.message, b.latestRelease], ['check_failed', 'GitHub 503', null]);
 });
+
+test('the check-in carries Comms, and a Comms change sends it again soon (a few times an hour at most)', async () => {
+  const { fetchImpl, calls } = service();
+  let comms = { state: 'starting', message: 'The rig is installing the speech engine', channels: [] };
+  const r = new StatusReporter({
+    rigName: 'Wing Pink', version: '0.7.2', fetchImpl, health: () => ({ ...health(), comms }),
+    config: { changeDelayMs: 10, changesPerHour: 2 },
+  });
+  r.changed();
+  await new Promise((res) => setTimeout(res, 40));
+  assert.equal(calls.length, 0, 'nothing before the first update check');
+
+  await r.report({ action: 'current', version: 'v0.7.2' }, null);
+  assert.equal(calls[0].body.comms.state, 'starting');
+
+  comms = { state: 'ready', message: null, channels: [{ input: 33, name: 'MD TB', error: null }] };
+  r.changed();
+  r.changed();
+  await new Promise((res) => setTimeout(res, 40));
+  assert.equal(calls.length, 2, 'changes close together make one check-in');
+  assert.equal(calls[1].body.comms.state, 'ready');
+  assert.equal(calls[1].body.update.status, 'up_to_date', 'the last update result is kept');
+
+  r.changed();
+  await new Promise((res) => setTimeout(res, 40));
+  r.changed();
+  await new Promise((res) => setTimeout(res, 40));
+  assert.equal(calls.length, 3, 'the hourly limit holds');
+});
