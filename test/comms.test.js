@@ -314,3 +314,23 @@ test('the rig status summary follows the engine and the chosen inputs, and says 
     await rig.close();
   }
 });
+
+test('inputs flat on the floor for a while are called out (microphone not allowed, or nothing patched)', async () => {
+  const cl = await startComsLog();
+  const engine = new ComsLogEngine({ url: cl.url, pollMs: 20, retryMs: 20, deadAfterMs: 80 });
+  try {
+    engine.setChannels([{ number: 33, name: 'MD TB' }]);
+    engine.start();
+    cl.levels = { 33: { level: -90, speaking: false, error: null } };
+    await until(() => engine.status().state === 'ready');
+    assert.deepEqual(engine.status().channelErrors, {}, 'not straight away');
+    await until(() => /allow the microphone/.test(engine.status().channelErrors[33] ?? ''));
+
+    // Real audio, however quiet, clears it.
+    cl.levels = { 33: { level: -62.5, speaking: false, error: null } };
+    await until(() => engine.status().channelErrors[33] === undefined);
+  } finally {
+    engine.stop();
+    await cl.close();
+  }
+});

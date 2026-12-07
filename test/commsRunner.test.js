@@ -12,7 +12,8 @@ const ZIP = Buffer.from('pretend engine zip');
 const SHA = createHash('sha256').update(ZIP).digest('hex');
 
 function setup({ sha256 = SHA, engineUp = false, downloadOk = true } = {}) {
-  const calls = { downloads: 0, spawned: [] };
+  const calls = { downloads: 0, spawned: [], killed: [] };
+  const killEngine = async (pattern) => { calls.killed.push(pattern); };
   const fetch = async (url) => {
     if (String(url).endsWith('/api/state')) {
       if (!engineUp) throw new Error('fetch failed');
@@ -33,7 +34,7 @@ function setup({ sha256 = SHA, engineUp = false, downloadOk = true } = {}) {
     calls.spawned.push({ exe, args, child });
     return child;
   };
-  return { calls, options: { fetch, unzip, spawn, supported: true, release: { version: '1.0.0', url: 'https://example.invalid/e.zip', sha256 }, restartMs: 20, checkMs: 10_000, retryInstallMs: 10_000 } };
+  return { calls, options: { fetch, unzip, spawn, killEngine, settleMs: 0, supported: true, release: { version: '1.0.0', url: 'https://example.invalid/e.zip', sha256 }, restartMs: 20, checkMs: 10_000, retryInstallMs: 10_000 } };
 }
 
 async function until(check, ms = 2000) {
@@ -54,8 +55,16 @@ test('installs the pinned engine once, starts it headless and restarts it if it 
     runner.start();
     await until(() => calls.spawned.length === 1);
     assert.equal(calls.downloads, 1);
-    assert.ok(calls.spawned[0].exe.endsWith('comslog/1.0.0/Coms Log.app/Contents/MacOS/Coms Log'));
-    assert.deepEqual(calls.spawned[0].args, ['--headless']);
+    // Through `open`, so macOS asks for the microphone as Coms Log, not as the bridge.
+    assert.equal(calls.spawned[0].exe, 'open');
+    const args = calls.spawned[0].args;
+    assert.deepEqual(args.slice(0, 3), ['-n', '-W', '-a']);
+    assert.ok(args[3].endsWith('comslog/1.0.0/Coms Log.app'));
+    assert.deepEqual(args.slice(4), ['--args', '--headless']);
+    // An engine left by an earlier bridge is ended first; only ones under our own folder match.
+    assert.equal(calls.killed.length, 1);
+    assert.ok(new RegExp(calls.killed[0]).test(join(installDir, 'comslog', '0.9.0', 'Coms Log.app', 'Contents', 'MacOS', 'Coms Log') + ' --headless'));
+    assert.ok(!new RegExp(calls.killed[0]).test('/Applications/Coms Log.app/Contents/MacOS/Coms Log'));
     assert.deepEqual(await readdir(join(installDir, 'comslog')), ['1.0.0'], 'the old version and the zip are gone');
     assert.equal(runner.status().state, 'running');
 

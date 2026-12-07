@@ -10,6 +10,10 @@
 //   ~/DownbeatMix/comslog/<version>/ and started headless; if it stops it is started again.
 // - macOS still asks a person to allow the microphone once per Mac (that is how it hears
 //   Dante Virtual Soundcard). Nothing here can click that for them.
+// - The app is started through `open`, as if someone had double-clicked it. Started as a
+//   plain child of the bridge, macOS holds the bridge's `node` responsible for the
+//   microphone: Coms Log never asks, never appears in the Microphone list, and records
+//   silence with no error.
 import { createHash } from 'node:crypto';
 import { spawn as nodeSpawn } from 'node:child_process';
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
@@ -36,11 +40,14 @@ export class CommsRunner {
     this.fetch = options.fetch ?? globalThis.fetch;
     this.spawn = options.spawn ?? nodeSpawn;
     this.unzip = options.unzip ?? unzipWithDitto;
+    this.killEngine = options.killEngine ?? killEngineWithPkill;
     this.log = options.log ?? (() => {});
     this.supported = options.supported ?? (process.platform === 'darwin' && process.arch === 'arm64');
     this.retryInstallMs = options.retryInstallMs ?? 10 * 60 * 1000;
     this.restartMs = options.restartMs ?? 5000;
     this.checkMs = options.checkMs ?? 30 * 1000;
+    // Time for an engine that was just ended to let go of its port.
+    this.settleMs = options.settleMs ?? 1500;
     this.child = null;
     this.stopping = false;
     this.state = 'idle'; // idle | external | installing | running | waiting | off
@@ -59,7 +66,14 @@ export class CommsRunner {
   start() {
     if (!this.supported) return this.#set('off', 'The speech engine only runs on Apple silicon Macs');
     if (!this.release.sha256) return this.#set('off', 'No speech engine build is pinned in this bridge version');
-    this.#ensure();
+    // An engine we installed that is still running belongs to an earlier bridge (it outlives
+    // a bridge update). End it and start our own, so it always runs the way this version
+    // starts it. An engine someone runs from elsewhere is not touched.
+    this.busy = true;
+    this.killEngine(this.#ours()).catch(() => {}).then(() => sleep(this.settleMs)).then(() => {
+      this.busy = false;
+      this.#ensure();
+    });
     this.timer = setInterval(() => this.#ensure(), this.checkMs);
     this.timer.unref?.();
   }
@@ -68,7 +82,15 @@ export class CommsRunner {
     this.stopping = true;
     clearInterval(this.timer);
     clearTimeout(this.restartTimer);
+    // The child is `open`, which only waits for the engine: end the engine itself too.
     this.child?.kill('SIGTERM');
+    this.killEngine(this.#ours()).catch(() => {});
+  }
+
+  /** Matches the command line of any engine installed under this bridge's folder. */
+  #ours() {
+    const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return `${escape(join(this.installDir, 'comslog'))}/.*/${escape(EXECUTABLE)}`;
   }
 
   status() {
@@ -142,10 +164,11 @@ export class CommsRunner {
   #run() {
     if (this.stopping) return;
     const started = Date.now();
-    const child = this.spawn(this.executable, ['--headless'], { stdio: 'ignore', cwd: this.dir });
+    // -n: our own instance; -W: `open` stays until the engine exits, so its exit is the engine's.
+    const child = this.spawn('open', ['-n', '-W', '-a', join(this.dir, APP), '--args', '--headless'], { stdio: 'ignore' });
     this.child = child;
     this.#set('running', null);
-    this.log(`comms: speech engine started (pid ${child.pid ?? '?'})`);
+    this.log('comms: speech engine started');
     const ended = (why) => {
       if (this.child !== child) return;
       this.child = null;
@@ -178,6 +201,17 @@ async function exists(path) {
   } catch {
     return false;
   }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Ends every process whose command line matches (the engine and its helper process).
+function killEngineWithPkill(pattern) {
+  return new Promise((resolve) => {
+    const p = nodeSpawn('pkill', ['-f', pattern], { stdio: 'ignore' });
+    p.on('error', () => resolve());
+    p.on('exit', () => resolve());
+  });
 }
 
 // ditto keeps the app bundle's signature and permissions intact (plain unzip tools may not).
