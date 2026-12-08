@@ -362,8 +362,9 @@ test('the megaphone pushes one input and its holder\'s notes to everyone, one ho
 
     a.send({ type: 'note', text: 'Doors are open' });
     assert.equal((await b.next('line')).line.push, true, "the holder's note goes to everyone");
+    await sleep(30);
+    a.drain('line');
     b.send({ type: 'note', text: 'copy' });
-    await a.next('line');
     assert.equal((await a.next('line')).line.push, undefined, "someone else's note is an ordinary one");
 
     // One at a time; a late joiner sees who has it.
@@ -381,6 +382,7 @@ test('the megaphone pushes one input and its holder\'s notes to everyone, one ho
     // It ends when its holder leaves.
     b.close();
     assert.equal((await a.next('megaphone')).megaphone, null);
+    a.drain('line');
     rig.engine.say(12, 'after the megaphone');
     assert.equal((await a.next('line')).line.push, undefined);
   } finally {
