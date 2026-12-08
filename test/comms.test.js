@@ -334,3 +334,73 @@ test('inputs flat on the floor for a while are called out (microphone not allowe
     await cl.close();
   }
 });
+
+test('the megaphone pushes one input and its holder\'s notes to everyone, one holder at a time', async () => {
+  const rig = await startRig();
+  try {
+    const a = await rig.device({ personId: 'a', name: 'Ana' });
+    const b = await rig.device({ personId: 'b', name: 'Ben' });
+    assert.deepEqual(a.welcome.features, ['megaphone']);
+    assert.equal(a.welcome.megaphone, null);
+    a.send({ type: 'channels.set', inputs: [12] });
+    await a.next('channels');
+    await b.next('channels');
+
+    // Turning it on for an input that is off switches that input on.
+    a.send({ type: 'megaphone.set', on: true, input: 15 });
+    assert.deepEqual((await b.next('channels')).channels.map((c) => c.id), ['12', '15']);
+    const on = (await b.next('megaphone')).megaphone;
+    assert.equal(on.by, 'Ana');
+    assert.equal(on.input, '15');
+    assert.equal(on.session, a.welcome.session);
+    assert.equal((await a.next('megaphone')).megaphone.by, 'Ana');
+
+    rig.engine.say(15, 'Five minutes to doors');
+    assert.equal((await b.next('line')).line.push, true);
+    rig.engine.say(12, 'not the pushed input');
+    assert.equal((await b.next('line')).line.push, undefined);
+
+    a.send({ type: 'note', text: 'Doors are open' });
+    assert.equal((await b.next('line')).line.push, true, "the holder's note goes to everyone");
+    await sleep(30);
+    a.drain('line');
+    b.send({ type: 'note', text: 'copy' });
+    assert.equal((await a.next('line')).line.push, undefined, "someone else's note is an ordinary one");
+
+    // One at a time; a late joiner sees who has it.
+    b.send({ type: 'megaphone.set', on: true, input: 12 });
+    assert.equal((await b.next('error')).code, 'megaphone_taken');
+    const late = await rig.device({ personId: 'c', name: 'Cy' });
+    assert.equal(late.welcome.megaphone.by, 'Ana');
+
+    // Anyone can turn it off, and then take it.
+    b.send({ type: 'megaphone.set', on: false });
+    assert.equal((await a.next('megaphone')).megaphone, null);
+    b.send({ type: 'megaphone.set', on: true, input: 12 });
+    assert.equal((await a.next('megaphone')).megaphone.by, 'Ben');
+
+    // It ends when its holder leaves.
+    b.close();
+    assert.equal((await a.next('megaphone')).megaphone, null);
+    a.drain('line');
+    rig.engine.say(12, 'after the megaphone');
+    assert.equal((await a.next('line')).line.push, undefined);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('switching the pushed input off ends the megaphone', async () => {
+  const rig = await startRig();
+  try {
+    const a = await rig.device({ personId: 'a', name: 'Ana' });
+    a.send({ type: 'megaphone.set', on: true, input: 15 });
+    assert.equal((await a.next('megaphone')).megaphone.input, '15');
+    a.send({ type: 'channels.set', inputs: [12] });
+    assert.equal((await a.next('megaphone')).megaphone, null);
+    a.send({ type: 'megaphone.set', on: true, input: 99 });
+    assert.equal((await a.next('error')).code, 'bad_message');
+  } finally {
+    await rig.close();
+  }
+});
