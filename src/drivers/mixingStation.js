@@ -43,6 +43,12 @@ import { DEFAULT_STEREO_PAIRS, findPairs } from '../stereoPairs.js';
 
 export const DEFAULT_MS_CONFIG = {
   wsUrl: 'ws://127.0.0.1:8091/',
+  // The console's Dante output patch, read so Comms knows which Dante channel carries each
+  // input (a rig's patch is not always "Dante N = channel N": Green, 2026-12-08).
+  // dLive (Yellow rig probe, 2026-12-08): routing.out.<port>.<slot>, both zero-based; port 3
+  // is "I/O 1", the Dante card; the value is a source number where input channel N's direct
+  // out is firstChannelValue + N - 1 (61 = Ch 1). The first value is also looked up live.
+  dante: { enabled: true, port: 3, firstChannelValue: 61 },
   // Mixing Station user with "API: Write" (Global settings -> Permissions -> Users).
   auth: null, // { user: 'admin', password: '...' }
   // Optional cap on input channels shown to phones (dLive has 128).
@@ -144,7 +150,11 @@ export class MixingStationDriver extends EventEmitter {
       groups: { ...DEFAULT_MS_CONFIG.groups, ...(config.groups ?? {}) },
       preamps: { ...DEFAULT_MS_CONFIG.preamps, ...(config.preamps ?? {}) },
       stereoPairs: { ...DEFAULT_STEREO_PAIRS, ...(config.stereoPairs ?? {}) },
+      dante: { ...DEFAULT_MS_CONFIG.dante, ...(config.dante ?? {}) },
     };
+    // Dante output slot (one-based) -> the console's source number for it.
+    this.danteOut = new Map();
+    this.danteFirstChannelValue = this.cfg.dante.firstChannelValue;
     this.lastDataAt = 0;
     this.connected = false;
     this.stopped = false;
@@ -406,7 +416,11 @@ export class MixingStationDriver extends EventEmitter {
       }
       if (this.cfg.preamps.enabled) await this.#loadGainRanges();
 
+      this.danteOut.clear();
+      const readsDante = this.cfg.dante.enabled && this.consoleModel === 'dlive';
+      if (readsDante) await this.#loadDanteSourceNumbers();
       const preampPaths = this.cfg.preamps.enabled ? ['ch.*.headamp.gain', 'ch.*.headamp.+48v', 'ch.*.preamp.trim'] : [];
+      if (readsDante) preampPaths.push(`routing.out.${this.cfg.dante.port}.*`);
       for (const p of [...preampPaths, 'ch.*.cfg.name', 'ch.*.cfg.color', 'ch.*.mix.sends.*.lvl', 'ch.*.mix.sends.*.on', 'ch.*.mix.sends.*.pan', 'ch.*.mix.lvl', 'ch.*.mix.on']) {
         this.#send({ path: '/console/data/subscribe', method: 'POST', body: { path: p, format: 'val' } });
       }
@@ -430,6 +444,35 @@ export class MixingStationDriver extends EventEmitter {
     } finally {
       if (this.ws === ws) this.syncing = false;
     }
+  }
+
+  // The source list is the same for every output. Input channel direct outs are a run of
+  // numbers starting at "Ch 1" (names repeat for stereo-linked channels, so only the first
+  // is looked up by name).
+  async #loadDanteSourceNumbers() {
+    try {
+      const defs = await this.#request(`/console/data/definitions2/routing.out.${this.cfg.dante.port}.0`, 'GET', null);
+      const first = (defs?.value?.enums ?? defs?.enums ?? []).find((e) => /^ch\s*0*1$/i.test(String(e?.name ?? '').trim()));
+      if (Number.isInteger(first?.id)) this.danteFirstChannelValue = first.id;
+    } catch {
+      /* keep the known dLive number */
+    }
+  }
+
+  /**
+   * Which Dante channel carries each input channel's direct out: Map(input number -> Dante
+   * channel, both one-based; the lowest when a channel is sent twice). Null when this
+   * console's patch is not known (then Comms assumes Dante N = channel N).
+   */
+  dantePatch() {
+    if (!this.connected || this.danteOut.size === 0) return null;
+    const inputs = this.channels.filter((c) => c.kind === 'input').length || 128;
+    const patch = new Map();
+    for (const [slot, value] of [...this.danteOut].sort((a, b) => a[0] - b[0])) {
+      const input = value - this.danteFirstChannelValue + 1;
+      if (input >= 1 && input <= inputs && !patch.has(input)) patch.set(input, slot);
+    }
+    return patch;
   }
 
   async #loadGainRanges() {
@@ -640,6 +683,16 @@ export class MixingStationDriver extends EventEmitter {
 
   #applyUpdate(path, v) {
     const p = path.split('.');
+    if (p[0] === 'routing' && p[1] === 'out' && p.length === 4) {
+      if (Number(p[2]) !== this.cfg.dante.port) return;
+      const slot = Number(p[3]) + 1;
+      const value = Math.round(Number(v));
+      if (!Number.isInteger(slot) || !Number.isFinite(value) || this.danteOut.get(slot) === value) return;
+      this.danteOut.set(slot, value);
+      // Repatched while running: Comms has to follow.
+      if (this.connected) this.emit('patch');
+      return;
+    }
     if (p[0] !== 'ch') return;
     const ch = Number(p[1]); // Mixing Station index
     if (p[2] === 'cfg' && (p[3] === 'name' || p[3] === 'color')) {

@@ -53,7 +53,7 @@ export class ComsLogEngine extends EventEmitter {
 
   /** The console inputs to transcribe: [{ number, name }]. Applied now, and again whenever the engine restarts. */
   setChannels(channels) {
-    this.wanted = channels.map((c) => ({ number: c.number, name: c.name }));
+    this.wanted = channels.map((c) => ({ number: c.number, name: c.name, dante: c.dante ?? c.number }));
     this.applied = null;
   }
 
@@ -103,7 +103,7 @@ export class ComsLogEngine extends EventEmitter {
     let device = null;
     if (this.wanted.length) {
       const { devices = [] } = await (await this.#get('/api/devices')).json();
-      const needed = Math.max(...this.wanted.map((c) => c.number));
+      const needed = Math.max(...this.wanted.map((c) => c.dante));
       device = devices.find((d) => this.deviceMatch.test(d.name) && d.inputs >= needed) ?? null;
       if (!device) {
         this.deviceProblem = devices.some((d) => this.deviceMatch.test(d.name))
@@ -115,7 +115,7 @@ export class ComsLogEngine extends EventEmitter {
     }
     this.deviceProblem = null;
     const channels = this.wanted.map((c) => ({
-      id: String(c.number), name: c.name || `Input ${c.number}`, device: device.key, channel: c.number, gate_db: this.#gateFor(state, c.number), enabled: true,
+      id: String(c.number), name: c.name || `Input ${c.number}`, device: device.key, channel: c.dante, gate_db: this.#gateFor(state, c.number), enabled: true,
     }));
     const want = channels.map((c) => `${c.id}:${c.channel}:${c.device}:true`);
     const body = {};
@@ -217,6 +217,7 @@ export class FakeCommsEngine extends EventEmitter {
 
   setChannels(channels) {
     this.wanted = channels.map((c) => c.number);
+    this.wantedDante = channels.map((c) => c.dante ?? c.number);
   }
 
   status() {

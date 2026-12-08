@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { attachWebSockets } from '../src/wsServer.js';
@@ -143,7 +143,7 @@ test('a rename on the desk reaches Comms, and the choice survives a restart', as
     rig.driver.emit('layout', { channels: [{ ch: 14, name: 'MD TB' }] });
     assert.equal((await d.next('channels')).channels[0].name, 'MD TB');
     await sleep(50);
-    assert.deepEqual(JSON.parse(await readFile(storeFile, 'utf8')), { inputs: [15] });
+    assert.deepEqual(JSON.parse(await readFile(storeFile, 'utf8')), { inputs: [15], by: 'console' });
     await rig.close();
 
     rig = await startRig({ commsOptions: { storeFile } });
@@ -402,5 +402,50 @@ test('switching the pushed input off ends the megaphone', async () => {
     assert.equal((await a.next('error')).code, 'bad_message');
   } finally {
     await rig.close();
+  }
+});
+
+test('inputs are listed by console number and heard on the Dante channel the console sends them to', async () => {
+  // Like Green: channel 15 leaves on Dante 61, channel 12 on Dante 12, channel 3 is not sent at all.
+  let patch = new Map([[12, 12], [15, 61], [9, 70]]);
+  const rig = await startRig({ commsOptions: { dantePatch: () => patch } });
+  try {
+    const a = await rig.device({ personId: 'a', name: 'Ana' });
+    assert.deepEqual(a.welcome.inputs.map((i) => i.ch), [12, 15], 'only inputs that reach this Mac (Dante 1 to 64)');
+
+    a.send({ type: 'channels.set', inputs: [3, 12, 15] });
+    assert.deepEqual((await a.next('channels')).channels.map((c) => [c.id, c.name]), [['12', 'Sax'], ['15', 'MC']]);
+    assert.deepEqual(rig.engine.wanted, [12, 15], 'the engine keeps the console numbers as ids');
+    assert.deepEqual(rig.engine.wantedDante, [12, 61], 'and listens on the Dante channels');
+
+    rig.engine.say(15, 'Speeches in four minutes');
+    const line = (await a.next('line')).line;
+    assert.equal(line.ch, '15');
+
+    // Repatched on the desk: the engine follows.
+    patch = new Map([[12, 12], [15, 20]]);
+    rig.comms.consoleChanged();
+    assert.deepEqual(rig.engine.wantedDante, [12, 20]);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('a choice saved as Dante numbers becomes console numbers once the patch is known', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'comms-'));
+  const storeFile = join(dir, 'comms.json');
+  await writeFile(storeFile, JSON.stringify({ inputs: [12, 61] }));
+  // Dante 61 is fed by console channel 15.
+  const rig = await startRig({ commsOptions: { storeFile, dantePatch: () => new Map([[12, 12], [15, 61]]) } });
+  try {
+    rig.comms.consoleChanged();
+    const a = await rig.device({ personId: 'a', name: 'Ana' });
+    assert.deepEqual(a.welcome.channels.map((c) => [c.id, c.name]), [['12', 'Sax'], ['15', 'MC']]);
+    assert.deepEqual(rig.engine.wantedDante, [12, 61], 'still the same audio');
+    await sleep(50);
+    assert.deepEqual(JSON.parse(await readFile(storeFile, 'utf8')), { inputs: [12, 15], by: 'console' });
+  } finally {
+    await rig.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });

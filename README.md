@@ -100,7 +100,7 @@ A copy of Coms Log that someone opened by hand is left alone and used as is. `"c
 
 Things to know:
 
-- **Console input N must be Dante Virtual Soundcard input N.** The bridge picks the Dante input by the console's channel number. Only inputs 1 to 64 are offered.
+- **Which Dante input carries a channel comes from the console's own patch.** On a dLive the bridge reads the Dante card's output patch (I/O 1) from Mixing Station, so a channel is listed by its console number and name and heard on whatever Dante input it is really sent to (Green sends production talkback, channel 36, on Dante 61). Channels that are not sent to this Mac's 64 Dante inputs are not offered. On a console whose patch the bridge cannot read (Wing today), console input N is taken to be Dante input N. A different Dante card slot: `mixingStation.dante.port` in `config.json` (zero-based output port, default 3 = I/O 1).
 - The bridge owns Coms Log's channel list. Channels added by hand in Coms Log are replaced by what was chosen in the app; a gate level tuned in Coms Log for an input is kept.
 - If the transcript falls behind or misses quiet talkers, open Coms Log on the Mac and adjust that channel's **Gate**, or pick another speech model there (or set `comms.model` in `config.json`).
 - `curl http://localhost:8790/health` shows `comms.runner` (`installing`, `running`, `external` for a hand-run copy, or why it is waiting) and `comms.engine` (`ready`, or why not: "Coms Log is not running on the rig's Mac", "Dante Virtual Soundcard was not found…") and any per-input problem such as `no audio yet`.

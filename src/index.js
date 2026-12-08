@@ -74,6 +74,7 @@ const comms =
         version,
         sharedToken: config.sharedToken ?? null,
         consoleInputs: () => bridge.consoleInputs(),
+        dantePatch: () => bridge.dantePatch(),
         maxInput: commsConfig.maxInput,
         maxChannels: commsConfig.maxChannels,
         engineVersion: () => commsRunner?.status().version ?? null,
