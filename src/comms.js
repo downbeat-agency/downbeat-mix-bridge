@@ -7,6 +7,9 @@
 //   the rig and is the same for everyone.
 // - Console input N is Dante input N on this Mac (the rigs' Dante patch is one-to-one).
 // - Names and colors always come from the console, never from the engine.
+// - The megaphone: one person at a time may push one input (their "Comms Mic") and their
+//   typed notes to every device, whatever each device has chosen to show. Those lines carry
+//   `push: true`. Anyone may turn it off; it ends when its holder disconnects.
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
@@ -43,6 +46,7 @@ export class Comms {
     this.nextLineId = 1;
     this.talking = [];
     this.lastDeviceAt = 0;
+    this.megaphone = null; // { session, by, input } while someone is pushing to everyone
 
     engine.on('lines', (lines) => this.#onLines(lines));
     engine.on('talking', (ids) => this.#onTalking(ids));
@@ -78,6 +82,7 @@ export class Comms {
       engine: this.engine.status(),
       inputs: this.selected,
       devices: [...this.sessions.values()].filter((s) => s.personId).map((s) => ({ personId: s.personId, name: s.name })),
+      megaphone: this.megaphone ? { by: this.megaphone.by, input: this.megaphone.input } : null,
       lines: this.lines.length,
     };
   }
@@ -128,6 +133,8 @@ export class Comms {
     conn.on('close', () => {
       this.sessions.delete(session.id);
       this.lastDeviceAt = Date.now();
+      // The megaphone does not outlive the person holding it.
+      if (this.megaphone?.session === session.id) this.#endMegaphone(`${session.name ?? 'its holder'} left`);
     });
   }
 
@@ -147,6 +154,8 @@ export class Comms {
         return this.#setChannels(session, msg);
       case 'note':
         return this.#note(session, msg);
+      case 'megaphone.set':
+        return this.#setMegaphone(session, msg);
       default:
         return this.#error(session, 'bad_message', `Unknown type ${msg.type}`);
     }
@@ -168,6 +177,8 @@ export class Comms {
       rig: this.opts.rigName,
       engine: this.#engineWire(),
       maxChannels: this.opts.maxChannels,
+      features: ['megaphone'],
+      megaphone: this.megaphone,
       ...this.#channelState(),
       lines: this.lines.slice(-BACKLOG),
     });
@@ -183,6 +194,8 @@ export class Comms {
     if (next.length > this.opts.maxChannels) return this.#error(session, 'too_many', `At most ${this.opts.maxChannels} channels can be on`);
     this.selected = next;
     this.opts.log(`comms: ${session.name ?? session.personId} set inputs to ${next.join(', ') || 'none'}`);
+    // Switching the pushed input off ends the push.
+    if (this.megaphone && !next.includes(Number(this.megaphone.input))) this.#endMegaphone('its input was switched off');
     if (this.opts.storeFile) writeFile(this.opts.storeFile, JSON.stringify({ inputs: next }) + '\n').catch(() => {});
     this.#pushToEngine();
     this.#broadcast({ type: 'channels', ...this.#channelState() });
@@ -193,8 +206,43 @@ export class Comms {
     const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, 280) : '';
     if (!text) return this.#error(session, 'bad_message', 'A note needs text');
     const line = { id: this.nextLineId++, ch: 'note', ts: Date.now() / 1000, text, kind: 'note', author: session.name ?? 'Someone' };
+    // The megaphone's holder types to everyone.
+    if (this.megaphone?.session === session.id) line.push = true;
     this.#keep(line);
     this.#broadcast({ type: 'line', line, session: session.id });
+  }
+
+  #setMegaphone(session, msg) {
+    if (msg.on !== true) {
+      if (this.megaphone) this.#endMegaphone(`${session.name ?? session.personId} turned it off`);
+      return;
+    }
+    // One at a time: someone else's has to be turned off first (anyone may do that).
+    if (this.megaphone && this.megaphone.session !== session.id) {
+      return this.#error(session, 'megaphone_taken', `${this.megaphone.by} has the megaphone`);
+    }
+    const input = msg.input;
+    const offered = new Set(this.#offered().map((i) => i.number));
+    if (offered.size === 0) return this.#error(session, 'console_offline', 'The console is not connected, so there is no mic to push');
+    if (!Number.isInteger(input) || !offered.has(input)) return this.#error(session, 'bad_message', 'input must be a console input number');
+    // The pushed input has to be written out; switch it on if it is not.
+    if (!this.selected.includes(input)) {
+      if (this.selected.length >= this.opts.maxChannels) return this.#error(session, 'too_many', `At most ${this.opts.maxChannels} channels can be on. Switch one off first.`);
+      this.selected = this.#clean([...this.selected, input]);
+      if (this.opts.storeFile) writeFile(this.opts.storeFile, JSON.stringify({ inputs: this.selected }) + '\n').catch(() => {});
+      this.#pushToEngine();
+      this.#broadcast({ type: 'channels', ...this.#channelState() });
+      this.#changed();
+    }
+    this.megaphone = { session: session.id, by: session.name ?? 'Someone', input: String(input) };
+    this.opts.log(`comms: ${this.megaphone.by} turned the megaphone on for input ${input}`);
+    this.#broadcast({ type: 'megaphone', megaphone: this.megaphone });
+  }
+
+  #endMegaphone(why) {
+    this.megaphone = null;
+    this.opts.log(`comms: megaphone off (${why})`);
+    this.#broadcast({ type: 'megaphone', megaphone: null });
   }
 
   // --- engine --------------------------------------------------------------
@@ -205,6 +253,7 @@ export class Comms {
       // A line from an input that has since been switched off is dropped.
       if (!on.has(String(l.ch))) continue;
       const line = { id: this.nextLineId++, ch: String(l.ch), ts: l.ts ?? Date.now() / 1000, dur: l.dur ?? null, text: l.text, kind: l.kind ?? 'voice' };
+      if (this.megaphone?.input === line.ch) line.push = true;
       this.#keep(line);
       this.#broadcast({ type: 'line', line });
     }

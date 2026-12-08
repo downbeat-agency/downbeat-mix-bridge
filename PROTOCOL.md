@@ -84,6 +84,7 @@ The words come from a speech engine on the rig's Mac ([Coms Log](https://github.
 | `hello` | `personId` (required), `name`, `token` | Must be first. |
 | `channels.set` | `inputs` (console input numbers) | The whole selection, for everyone on the rig. Anyone may send it. Unknown numbers are ignored; more than `maxChannels` is refused (`too_many`); refused with `console_offline` while the console is not connected. Saved on the rig (`comms.json` next to `config.json`). |
 | `note` | `text` | A typed line (up to 280 characters). Everyone gets it as a `line` of kind `note`. |
+| `megaphone.set` | `on`, `input` (console input number, with `on: true`) | The megaphone (0.8.0+): push one input and the sender's typed notes to every device. One at a time: refused with `megaphone_taken` while someone else holds it. `on: false` turns it off, from anyone. An input that is not being written out is switched on (`too_many` if there is no room). |
 
 ### Bridge → device
 
@@ -94,11 +95,14 @@ The words come from a speech engine on the rig's Mac ([Coms Log](https://github.
 | `line` | `line`, `session` | One new line. `session` is the sender's session for a typed note (so a device can skip alerting on its own note). |
 | `talking` | `channels` (channel ids) | Inputs with someone talking right now; the line follows when they stop. |
 | `engine` | `engine` | The speech engine's state changed. |
-| `error` | `code`, `message` | `not_signed_in`, `unauthorized`, `bad_json`, `bad_message`, `too_many`, `console_offline`. |
+| `megaphone` | `megaphone` | The megaphone was turned on or off. `{ session, by, input }` or `null`. |
+| `error` | `code`, `message` | `not_signed_in`, `unauthorized`, `bad_json`, `bad_message`, `too_many`, `console_offline`, `megaphone_taken`. |
 
 - `inputs[i]` is `{ ch, name, color }`: a console input a device may switch on. `ch` is the one-based console input number (not the zero-based Mix index). Only inputs 1 to 64 are offered (Dante Virtual Soundcard carries 64 at 48 kHz). Empty while the console is offline.
 - `channels[i]` is `{ id, name, color, error }`: an input being transcribed. `id` is the console input number as a string. `error` is the engine's problem with that input (for example `no audio yet`) or `null`.
 - `groups` is reserved (always `[]` today).
+- `welcome.features` lists what this bridge supports beyond 0.7.0 (`megaphone`); `welcome.megaphone` is the current one or `null`.
+- The megaphone: while it is on, `line`s from its `input` and typed notes from its holder carry `push: true`. A device shows a pushed line whatever the person chose to see (the app shows it over the chart reader even with the banner off). It ends when its holder's connection closes, when anyone sends `megaphone.set` with `on: false`, or when its input is switched off.
 - `line` is `{ id, ch, ts, dur, text, kind, author }`. `id` counts up on the bridge. `ch` is a channel `id`, or `note` for a typed line. `ts` is Unix seconds. `kind` is `voice` or `note`; `author` is set on notes.
 - `engine` is `{ state, message }` with `state` `ready`, `starting` (loading the speech model) or `failed` (`message` says why: Coms Log is not running, Dante Virtual Soundcard was not found, …).
 
