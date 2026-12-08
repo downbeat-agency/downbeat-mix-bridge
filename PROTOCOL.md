@@ -75,7 +75,7 @@ Gain belongs to the channel, not to one mix: changing it changes that input in e
 
 A second endpoint on the same bridge: `ws://<mac-mini>:8790/v1/comms`. Same discovery, same rig token. It carries a running log of what is said on the console inputs the rig is transcribing (mainly the MD's talkback), for production people. Bridges before 0.7.0 refuse the path (HTTP 400): the app then says Comms is not reachable on that rig. Mix is unaffected either way.
 
-The words come from a speech engine on the rig's Mac ([Coms Log](https://github.com/connorduckett/coms-log), local Whisper, no cloud). The bridge never touches audio: it tells the engine which Dante inputs to listen to and relays its lines. **Console input N is Dante Virtual Soundcard input N** (the rigs' Dante patch is one-to-one), so a channel is picked by its console number and named and colored by the console.
+The words come from a speech engine on the rig's Mac ([Coms Log](https://github.com/connorduckett/coms-log), local Whisper, no cloud). The bridge never touches audio: it tells the engine which Dante inputs to listen to and relays its lines. A channel is always picked by its console number and named and colored by the console. Which Dante Virtual Soundcard input carries it comes from the console's own Dante output patch where the bridge can read it (dLive, 0.8.1+); otherwise console input N is taken to be Dante input N.
 
 ### Device → bridge
 

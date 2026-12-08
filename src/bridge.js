@@ -54,6 +54,7 @@ export class Bridge {
     driver.on('status', (s) => this.#onConsoleStatus(s));
     driver.on('change', (c) => this.#onConsoleChange(c));
     driver.on('layout', (l) => this.#onLayout(l));
+    driver.on('patch', () => this.opts.onConsoleLayout());
     driver.on('meters', (m) => {
       this.lastMeters = m;
     });
@@ -90,6 +91,12 @@ export class Bridge {
     return this.state.channels
       .filter((c) => c && (c.kind ?? 'input') === 'input')
       .map((c) => ({ number: c.number ?? c.ch + 1, name: c.name ?? '', color: c.color ?? null }));
+  }
+
+  /** Input number -> Dante channel from the console's own patch, or null when it is not known. */
+  dantePatch() {
+    if (!this.connected) return null;
+    return this.driver.dantePatch?.() ?? null;
   }
 
   // --- phone connections -------------------------------------------------

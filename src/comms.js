@@ -5,7 +5,12 @@
 //
 // - Anyone on the rig may choose the inputs (product decision); the choice is saved on
 //   the rig and is the same for everyone.
-// - Console input N is Dante input N on this Mac (the rigs' Dante patch is one-to-one).
+// - Which Dante input on this Mac carries a console input comes from the console's own
+//   output patch when the console reports it (options.dantePatch). Rigs differ: on Green,
+//   production talkback is channel 36 on the desk and Dante 61. When the patch is not
+//   known, console input N is taken to be Dante input N.
+// - Inputs are always named and numbered as on the console; only inputs that reach this
+//   Mac over Dante are offered.
 // - Names and colors always come from the console, never from the engine.
 // - The megaphone: one person at a time may push one input (their "Comms Mic") and their
 //   typed notes to every device, whatever each device has chosen to show. Those lines carry
@@ -29,6 +34,8 @@ export class Comms {
       version: options.version ?? null,
       sharedToken: options.sharedToken ?? null,
       consoleInputs: options.consoleInputs ?? (() => []),
+      // () => Map(console input number -> Dante input number) or null when not known.
+      dantePatch: options.dantePatch ?? (() => null),
       // Dante Virtual Soundcard carries 64 channels at 48 kHz.
       maxInput: options.maxInput ?? 64,
       maxChannels: options.maxChannels ?? 8,
@@ -61,6 +68,8 @@ export class Comms {
       try {
         const saved = JSON.parse(await readFile(this.opts.storeFile, 'utf8'));
         if (Array.isArray(saved.inputs)) this.selected = this.#clean(saved.inputs);
+        // Before 0.8.1 the saved numbers were Dante inputs; see #adoptConsoleNumbers.
+        this.savedAsDante = saved.by !== 'console';
       } catch {
         // First run: nothing chosen yet.
       }
@@ -118,9 +127,34 @@ export class Comms {
 
   /** The console came back, dropped, or a channel was renamed: names and the offered list may have changed. */
   consoleChanged() {
+    this.#adoptConsoleNumbers();
     this.#pushToEngine();
     this.#broadcast({ type: 'channels', ...this.#channelState() });
     this.#changed();
+  }
+
+  // A choice saved before 0.8.1 lists Dante inputs. Once the console's patch is known, turn
+  // it into console inputs (the channel that feeds each of those Dante inputs), once.
+  #adoptConsoleNumbers() {
+    if (!this.savedAsDante) return;
+    const patch = this.opts.dantePatch();
+    if (!patch) return;
+    this.savedAsDante = false;
+    const byDante = new Map([...patch].map(([input, dante]) => [dante, input]));
+    const next = this.#clean(this.selected.map((n) => byDante.get(n)).filter(Boolean));
+    if (next.join() !== this.selected.join()) this.opts.log(`comms: saved inputs ${this.selected.join(', ')} are console inputs ${next.join(', ') || 'none'} on this rig's Dante patch`);
+    this.selected = next;
+    this.#save();
+  }
+
+  #save() {
+    if (this.opts.storeFile) writeFile(this.opts.storeFile, JSON.stringify({ inputs: this.selected, by: 'console' }) + '\n').catch(() => {});
+  }
+
+  /** The Dante input that carries a console input, or null when it does not reach this Mac. */
+  #danteFor(number, patch = this.opts.dantePatch()) {
+    const dante = patch ? patch.get(number) : number;
+    return Number.isInteger(dante) && dante >= 1 && dante <= this.opts.maxInput ? dante : null;
   }
 
   // --- devices -------------------------------------------------------------
@@ -196,7 +230,7 @@ export class Comms {
     this.opts.log(`comms: ${session.name ?? session.personId} set inputs to ${next.join(', ') || 'none'}`);
     // Switching the pushed input off ends the push.
     if (this.megaphone && !next.includes(Number(this.megaphone.input))) this.#endMegaphone('its input was switched off');
-    if (this.opts.storeFile) writeFile(this.opts.storeFile, JSON.stringify({ inputs: next }) + '\n').catch(() => {});
+    this.#save();
     this.#pushToEngine();
     this.#broadcast({ type: 'channels', ...this.#channelState() });
     this.#changed();
@@ -229,7 +263,7 @@ export class Comms {
     if (!this.selected.includes(input)) {
       if (this.selected.length >= this.opts.maxChannels) return this.#error(session, 'too_many', `At most ${this.opts.maxChannels} channels can be on. Switch one off first.`);
       this.selected = this.#clean([...this.selected, input]);
-      if (this.opts.storeFile) writeFile(this.opts.storeFile, JSON.stringify({ inputs: this.selected }) + '\n').catch(() => {});
+      this.#save();
       this.#pushToEngine();
       this.#broadcast({ type: 'channels', ...this.#channelState() });
       this.#changed();
@@ -272,25 +306,34 @@ export class Comms {
 
   #pushToEngine() {
     const names = new Map(this.#offered().map((i) => [i.number, i.name]));
-    this.engine.setChannels(this.selected.map((number) => ({ number, name: names.get(number) ?? '' })));
+    const patch = this.opts.dantePatch();
+    // The engine keeps the console's number as the channel's id and listens on its Dante input.
+    this.engine.setChannels(
+      this.selected
+        .map((number) => ({ number, name: names.get(number) ?? '', dante: this.#danteFor(number, patch) }))
+        .filter((c) => c.dante !== null),
+    );
   }
 
   // --- wire ----------------------------------------------------------------
 
   /** Console inputs a device may choose: named by the desk, within the Dante range. */
   #offered() {
-    return this.opts.consoleInputs().filter((i) => Number.isInteger(i.number) && i.number >= 1 && i.number <= this.opts.maxInput);
+    const patch = this.opts.dantePatch();
+    return this.opts.consoleInputs().filter((i) => Number.isInteger(i.number) && i.number >= 1 && this.#danteFor(i.number, patch) !== null);
   }
 
   #channelState() {
     const offered = this.#offered();
     const byNumber = new Map(offered.map((i) => [i.number, i]));
+    const byAny = new Map(this.opts.consoleInputs().map((i) => [i.number, i]));
     const errors = this.engine.status().channelErrors ?? {};
     return {
       inputs: offered.map((i) => ({ ch: i.number, name: i.name ?? '', color: i.color ?? null })),
       channels: this.selected.map((number) => {
         const input = byNumber.get(number);
-        return { id: String(number), name: input?.name || `Input ${number}`, color: input?.color ?? null, error: errors[String(number)] ?? null };
+        const unreachable = offered.length > 0 && !input ? 'This channel is not sent to the rig’s Mac over Dante' : null;
+        return { id: String(number), name: input?.name || byAny.get(number)?.name || `Input ${number}`, color: input?.color ?? null, error: errors[String(number)] ?? unreachable };
       }),
       groups: [],
     };
@@ -302,7 +345,8 @@ export class Comms {
   }
 
   #clean(list) {
-    return [...new Set(list.filter((n) => Number.isInteger(n) && n >= 1 && n <= this.opts.maxInput))].sort((a, b) => a - b);
+    // Console input numbers (a dLive has 128); whether one reaches this Mac is #danteFor's job.
+    return [...new Set(list.filter((n) => Number.isInteger(n) && n >= 1 && n <= 512))].sort((a, b) => a - b);
   }
 
   #send(session, msg) {

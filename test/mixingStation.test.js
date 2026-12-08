@@ -70,6 +70,9 @@ function fakeMixingStation({ users = { admin: '' }, info = {}, targets = TARGETS
       }
       if (msg.path === '/console/information') return reply(msg, { channelTypes: CHANNEL_TYPES, ...info });
       if (msg.path === '/console/mixTargets') return reply(msg, { targets });
+      if (msg.path.startsWith('/console/data/definitions2/routing.out.')) {
+        return reply(msg, { value: { enums: [{ name: 'Unassigned', id: 0 }, { name: 'Main L', id: 55 }, { name: 'Ch 1', id: 61 }, { name: 'Ch 2', id: 62 }, { name: 'Ch 2', id: 63 }] } });
+      }
       if (msg.path.startsWith('/console/data/definitions/')) {
         const def = /headamp\.gain$/.test(msg.path) ? { min: -2.5, max: 45 } : /preamp\.trim$/.test(msg.path) ? { min: -18, max: 18 } : { min: -37, max: 37 };
         return reply(msg, { definitions: { x: { definition: def } } });
@@ -635,4 +638,34 @@ test('mix numbers follow the console: one number per mix, stereo included, per M
   assert.equal(split(128), 1);
   assert.equal(split(132), 1, 'first stereo mix');
   assert.equal(split(144), 13, 'the spare the desk calls "Mix 13"');
+});
+
+test('reads the Dante output patch: which Dante channel carries each input (like Green, where a channel leaves on Dante 61)', async () => {
+  // The fake desk has 4 inputs. Dante out 1..3 = Ch 1..3; Dante 61 = Ch 4 (value 64); Dante 36 = a mix (17); another port is ignored.
+  const extraData = [
+    ['routing.out.3.0', 61], ['routing.out.3.1', 62], ['routing.out.3.2', 63],
+    ['routing.out.3.60', 64], ['routing.out.3.35', 17], ['routing.out.3.70', 64], ['routing.out.4.5', 62], ['routing.out.3.80', 96],
+  ];
+  const { driver, ms, close } = await setup({}, { extraData });
+  try {
+    const patch = driver.dantePatch();
+    assert.deepEqual([...patch].sort((a, b) => a[0] - b[0]), [[1, 1], [2, 2], [3, 3], [4, 61]], 'the lowest Dante channel wins when a channel is sent twice');
+
+    // Repatched on the console while running.
+    const changed = new Promise((r) => driver.once('patch', r));
+    ms.push('routing.out.3.35', 64);
+    await changed;
+    assert.equal(driver.dantePatch().get(4), 36);
+  } finally {
+    await close();
+  }
+});
+
+test('a console with no readable patch has none (Comms then assumes Dante N = channel N)', async () => {
+  const { driver, close } = await setup();
+  try {
+    assert.equal(driver.dantePatch(), null);
+  } finally {
+    await close();
+  }
 });
