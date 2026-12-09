@@ -88,12 +88,14 @@ export class StatusReporter {
     if (!this.enabled || !this.last || this.changeTimer) return;
     const t = this.now();
     this.changeTimes = (this.changeTimes ?? []).filter((x) => t - x < 3600_000);
-    if (this.changeTimes.length >= this.cfg.changesPerHour) return;
-    this.changeTimes.push(t);
+    // Over the hourly limit the change is held, not dropped: it goes out when a slot frees,
+    // so the page never keeps showing a state the rig has already left.
+    const wait = this.changeTimes.length >= this.cfg.changesPerHour ? this.changeTimes[0] + 3600_000 - t : 0;
+    this.changeTimes.push(t + wait);
     this.changeTimer = setTimeout(() => {
       this.changeTimer = null;
       this.report(this.last.result, this.last.lastUpdate);
-    }, this.cfg.changeDelayMs);
+    }, wait + this.cfg.changeDelayMs);
     this.changeTimer.unref?.();
   }
 

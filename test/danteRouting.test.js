@@ -270,3 +270,15 @@ test('reaches the console through whichever of the Mac’s interfaces gets there
   assert.equal(consoleQueries[0].bindAddress, '169.254.23.71');
   assert.equal(consoleQueries.at(-1).bindAddress, '169.254.198.2');
 });
+
+test('after a failed read it tries again soon, then settles to the long interval', async () => {
+  const net = fakeNetwork({ dvsAnswers: false });
+  const routing = new DanteRouting({ ...net, retryMs: 20, refreshMs: 60_000 });
+  await routing.start();
+  assert.equal(routing.routing(), null);
+  // The card answers a moment later (as after a restart).
+  routing.opts.query = fakeNetwork().query;
+  await new Promise((res) => setTimeout(res, 120));
+  routing.stop();
+  assert.equal(routing.routing()?.txToRx.get(36), 61);
+});

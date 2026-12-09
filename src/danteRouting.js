@@ -264,6 +264,7 @@ export class DanteRouting extends EventEmitter {
     super();
     this.opts = {
       refreshMs: 5 * 60_000,
+      retryMs: 30_000,
       timeoutMs: 1500,
       bonjourMs: 1500,
       dnsSd: (args, ms) => runDnsSd(args, ms),
@@ -279,14 +280,30 @@ export class DanteRouting extends EventEmitter {
   }
 
   start() {
-    const tick = () => this.refresh().catch((err) => this.#fail(err.message));
-    this.timer = setInterval(tick, this.opts.refreshMs);
+    this.stopped = false;
+    this.retryMs = this.opts.retryMs;
+    return this.#tick();
+  }
+
+  // Every refreshMs once read; after a failed read (a Dante card can be slow to answer right
+  // after a restart) again in retryMs, doubling up to refreshMs.
+  async #tick() {
+    const r = await this.refresh().catch((err) => this.#fail(err.message));
+    if (this.stopped) return r;
+    let wait = this.opts.refreshMs;
+    if (r) this.retryMs = this.opts.retryMs;
+    else {
+      wait = Math.min(this.retryMs, this.opts.refreshMs);
+      this.retryMs = Math.min(this.retryMs * 2, this.opts.refreshMs);
+    }
+    this.timer = setTimeout(() => this.#tick(), wait);
     this.timer.unref?.();
-    return tick();
+    return r;
   }
 
   stop() {
-    clearInterval(this.timer);
+    this.stopped = true;
+    clearTimeout(this.timer);
   }
 
   routing() {
