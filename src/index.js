@@ -12,6 +12,7 @@ import { StatusReporter } from './statusReport.js';
 import { attachWebSockets } from './wsServer.js';
 import { Bridge } from './bridge.js';
 import { Comms } from './comms.js';
+import { DanteRouting, composePatch } from './danteRouting.js';
 import { ComsLogEngine, FakeCommsEngine } from './commsEngine.js';
 import { CommsRunner } from './commsRunner.js';
 import { FakeDliveDriver } from './drivers/fakeDlive.js';
@@ -66,6 +67,12 @@ const commsRunner =
   commsConfig.enabled !== false && driverName !== 'fake' && args.config && commsConfig.installEngine !== false
     ? new CommsRunner({ installDir, engineUrl: commsConfig.engineUrl, log })
     : null;
+// Which of this Mac's Dante receive channels each console channel lands on (Dante Controller
+// may move them, as on dLive Green). Read only; without it Comms assumes receive N = transmit N.
+const danteRouting =
+  commsConfig.enabled !== false && driverName !== 'fake' && process.platform === 'darwin' && commsConfig.danteRouting !== false
+    ? new DanteRouting({ log })
+    : null;
 const comms =
   commsConfig.enabled === false
     ? null
@@ -74,7 +81,8 @@ const comms =
         version,
         sharedToken: config.sharedToken ?? null,
         consoleInputs: () => bridge.consoleInputs(),
-        dantePatch: () => bridge.dantePatch(),
+        dantePatch: () => composePatch(bridge.dantePatch(), danteRouting?.routing()?.txToRx ?? null),
+        routingNote: () => (danteRouting && !danteRouting.routing() && danteRouting.status().message ? `Could not read this Mac’s Dante routing (${danteRouting.status().message}), so input N is assumed to arrive on Dante N` : null),
         maxInput: commsConfig.maxInput,
         maxChannels: commsConfig.maxChannels,
         engineVersion: () => commsRunner?.status().version ?? null,
@@ -87,7 +95,7 @@ const comms =
 const server = createServer((req, res) => {
   if (req.url === '/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify({ ...bridge.health(), comms: comms ? { ...comms.health(), runner: commsRunner?.status() ?? null } : null }));
+    return res.end(JSON.stringify({ ...bridge.health(), comms: comms ? { ...comms.health(), runner: commsRunner?.status() ?? null, danteRouting: danteRouting?.status() ?? null } : null }));
   }
   res.writeHead(404).end();
 });
@@ -98,6 +106,16 @@ attachWebSockets(server, {
 
 bridge.start();
 await comms?.start();
+if (danteRouting && comms) {
+  danteRouting.on('change', () => {
+    try {
+      comms.consoleChanged();
+    } catch (err) {
+      log(`comms: ${err.message}`);
+    }
+  });
+  danteRouting.start().catch((err) => log(`dante: ${err.message}`));
+}
 commsRunner?.start();
 await driver.connect();
 server.listen(port, '0.0.0.0', () => log(`mix bridge ${version} for ${rigName} on :${port} (driver: ${driverName})`));
@@ -155,6 +173,7 @@ const shutdown = async () => {
   updater?.stop();
   bridge.stop();
   comms?.stop();
+  danteRouting?.stop();
   commsRunner?.stop();
   await driver.close();
   server.close(() => process.exit(0));
