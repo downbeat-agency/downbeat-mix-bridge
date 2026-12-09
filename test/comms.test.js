@@ -315,7 +315,7 @@ test('the rig status summary follows the engine and the chosen inputs, and says 
   }
 });
 
-test('inputs flat on the floor for a while are called out (microphone not allowed, or nothing patched)', async () => {
+test('inputs flat on the floor since the engine started are called out, until something is heard', async () => {
   const cl = await startComsLog();
   const engine = new ComsLogEngine({ url: cl.url, pollMs: 20, retryMs: 20, deadAfterMs: 80 });
   try {
@@ -329,6 +329,11 @@ test('inputs flat on the floor for a while are called out (microphone not allowe
     // Real audio, however quiet, clears it.
     cl.levels = { 33: { level: -62.5, speaking: false, error: null } };
     await until(() => engine.status().channelErrors[33] === undefined);
+
+    // Once something has been heard, a silent input is just a mic that is off: no warning.
+    cl.levels = { 33: { level: -90, speaking: false, error: null } };
+    await sleep(250);
+    assert.equal(engine.status().channelErrors[33], undefined);
   } finally {
     engine.stop();
     await cl.close();

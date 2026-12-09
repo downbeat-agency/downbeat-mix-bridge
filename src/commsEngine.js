@@ -13,7 +13,7 @@ const PROMPT = 'Talkback at a live music event. The music director calls cues, s
 /** Events: 'state' ({ state: 'ready'|'starting'|'failed', message }), 'lines' ([{ ch, ts, dur, text, kind }]), 'talking' ([channel ids]). */
 // Coms Log reports -90 dB for an input with no signal at all.
 const SILENCE_DB = -89.9;
-export const NO_SIGNAL = 'No signal at all. On the rig’s Mac, allow the microphone for Coms Log (System Settings, Privacy & Security, Microphone) and check the Dante patch';
+export const NO_SIGNAL = 'No signal yet. If this stays after someone talks, allow the microphone for Coms Log on the rig’s Mac (System Settings, Privacy & Security, Microphone) and check the Dante patch';
 
 export class ComsLogEngine extends EventEmitter {
   constructor(options = {}) {
@@ -93,6 +93,9 @@ export class ComsLogEngine extends EventEmitter {
     if (!token) throw new Error('no change token in the page (is something else on this port?)');
     this.token = token;
     this.seq = 0;
+    // A new engine (or a restarted one) has heard nothing yet.
+    this.heard = false;
+    this.deadSince = null;
   }
 
   // Makes the engine listen to exactly the wanted inputs on the Dante device.
@@ -161,10 +164,13 @@ export class ComsLogEngine extends EventEmitter {
 
     const levels = feed.levels ?? {};
     this.channelErrors = Object.fromEntries(Object.entries(levels).filter(([, v]) => v?.error).map(([k, v]) => [k, v.error]));
-    // Every input flat on the floor for a while is not a quiet room (a live input has some
-    // noise): the Mac is giving the engine no audio at all. Say so instead of failing silently.
+    // Every input flat on the floor since the engine started may mean the Mac is giving it
+    // no audio at all (microphone not allowed). Say so instead of failing silently.
     const read = Object.entries(levels).filter(([, v]) => typeof v?.level === 'number');
-    const dead = read.length > 0 && read.every(([, v]) => v.level <= SILENCE_DB);
+    // A mic that is switched off is also flat on the floor, so this only counts until the
+    // engine has heard something once: after that, silence is just nobody talking.
+    if (read.some(([, v]) => v.level > SILENCE_DB) || (typeof feed.seq === 'number' && feed.seq > 0)) this.heard = true;
+    const dead = !this.heard && read.length > 0 && read.every(([, v]) => v.level <= SILENCE_DB);
     if (!dead) this.deadSince = null;
     else this.deadSince ??= Date.now();
     if (dead && Date.now() - this.deadSince >= this.deadAfterMs) {
