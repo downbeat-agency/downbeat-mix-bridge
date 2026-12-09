@@ -3,7 +3,7 @@
 // Sends only Dante reads (receive list, transmit names). Changes nothing.
 import { DanteRouting } from '../src/danteRouting.js';
 
-const routing = new DanteRouting({ log: (l) => console.log(l), bonjourMs: Number(process.env.BONJOUR_MS ?? 2000) });
+const routing = new DanteRouting({ log: (l) => console.log(l), bonjourMs: Number(process.env.BONJOUR_MS ?? 2000), debug: true });
 const r = await routing.refresh();
 if (!r) {
   console.log('could not read the routing:', routing.status().message);

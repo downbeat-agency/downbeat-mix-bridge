@@ -213,6 +213,14 @@ async function bonjourDevices(dnsSd, ms) {
   return devices;
 }
 
+/** Local addresses to send from, those on the same /16 as the target first, then any. */
+export function bindOrder(local, target) {
+  const net = (a) => a.split('.').slice(0, 2).join('.');
+  const same = local.filter((a) => net(a) === net(target));
+  const rest = local.filter((a) => net(a) !== net(target));
+  return [...same, ...rest, undefined];
+}
+
 function localAddresses() {
   const out = [];
   for (const list of Object.values(networkInterfaces())) for (const a of list ?? []) if (a.family === 'IPv4' && !a.internal) out.push(a.address);
@@ -297,6 +305,10 @@ export class DanteRouting extends EventEmitter {
     for (let start = 1; start <= max; start += step) {
       const packet = arcRequest(opcode, start, this.messageId++, opcode === OP_TX_NAMES ? start + step - 1 : 0);
       const reply = await this.opts.query({ address: device.address, port: device.port, bindAddress: device.bindAddress, packet, timeoutMs: this.opts.timeoutMs });
+      if (this.opts.debug) {
+        const what = reply ? `${reply.length} bytes, result 0x${reply.length >= 10 ? reply.readUInt16BE(8).toString(16) : '?'}: ${reply.subarray(0, 48).toString('hex')}` : 'no reply';
+        this.opts.log(`dante debug: 0x${opcode.toString(16)} from ${start} to ${device.address}:${device.port} via ${device.bindAddress ?? 'any'} -> ${what}`);
+      }
       if (!reply) {
         if (start === 1) return null;
         break;
@@ -317,15 +329,28 @@ export class DanteRouting extends EventEmitter {
     const mine = new Set(this.opts.localAddresses());
     const self = devices.find((d) => d.addresses.some((a) => mine.has(a)));
     if (!self) return this.#fail(devices.length ? 'this Mac’s Dante Virtual Soundcard is not on the Dante network' : 'no Dante devices found');
-    const selfAddress = self.addresses.find((a) => mine.has(a));
-    const rx = await this.#pages({ address: selfAddress, port: self.port, bindAddress: selfAddress }, OP_RX, parseRxPage, 16, 512);
+    // The Mac can sit on the Dante network through more than one interface (dLive Green:
+    // en0 and en6, both 169.254.x) and only one of them reaches the console. Try each.
+    const local = [...mine];
+    let rx = null;
+    for (const address of self.addresses.filter((a) => mine.has(a))) {
+      rx = await this.#pages({ address, port: self.port, bindAddress: address }, OP_RX, parseRxPage, 16, 512);
+      if (rx) break;
+    }
     if (!rx) return this.#fail('the Dante Virtual Soundcard did not answer');
     const consoleName = consoleDeviceOf(rx, self.name);
     const consoleDevice = devices.find((d) => d.name === consoleName);
     if (!consoleDevice) return this.#fail(consoleName ? `${consoleName} did not answer` : 'nothing is subscribed on the Mac');
-    const target = { address: consoleDevice.addresses[0], port: consoleDevice.port, bindAddress: selfAddress };
-    const info = (await this.#pages(target, OP_TX_INFO, parseTxInfoPage, 32, 512)) ?? [];
-    const labels = (await this.#pages(target, OP_TX_NAMES, parseTxNamesPage, 32, 512)) ?? [];
+    let info = [];
+    let labels = [];
+    search: for (const address of consoleDevice.addresses) {
+      for (const bindAddress of bindOrder(local, address)) {
+        const candidate = { address, port: consoleDevice.port, bindAddress };
+        info = (await this.#pages(candidate, OP_TX_INFO, parseTxInfoPage, 32, 512)) ?? [];
+        labels = (await this.#pages(candidate, OP_TX_NAMES, parseTxNamesPage, 32, 512)) ?? [];
+        if (info.length || labels.length) break search;
+      }
+    }
     if (!info.length && !labels.length) return this.#fail(`${consoleName} did not list its channels`);
     // A label set in Dante Controller is what a subscription names first.
     const txToRx = mapTxToRx(rx, consoleName, [...labels, ...info]);

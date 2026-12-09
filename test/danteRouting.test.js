@@ -187,7 +187,7 @@ test('reads dns-sd browse, resolve and address output', () => {
   assert.deepEqual(parseAddresses(addr), ['169.254.184.138']);
 });
 
-function fakeNetwork({ rx = greenRx, tx = greenTx, dvsAnswers = true } = {}) {
+function fakeNetwork({ rx = greenRx, tx = greenTx, dvsAnswers = true, consoleVia = null } = {}) {
   const sent = [];
   const dnsSd = async (args) => {
     if (args[0] === '-B') return '11:40:01.002  Add        3   4 local.               _netaudio-arc._udp.  green-dlive\n11:40:01.002  Add        2   4 local.               _netaudio-arc._udp.  Green-macmini\n';
@@ -201,6 +201,7 @@ function fakeNetwork({ rx = greenRx, tx = greenTx, dvsAnswers = true } = {}) {
     const opcode = packet.readUInt16BE(6);
     const start = packet.readUInt16BE(12);
     if (address === '169.254.198.2' && opcode === 0x3000) return dvsAnswers && start === 1 ? rxPage(rx, { messageId: id }) : null;
+    if (address === '169.254.184.138' && consoleVia && bindAddress !== consoleVia) return null;
     if (address === '169.254.184.138' && opcode === 0x2000) return start === 1 ? txInfoPage(tx, { messageId: id }) : null;
     if (address === '169.254.184.138' && opcode === 0x2010) return start === 1 ? txNamesPage(tx, { messageId: id }) : null;
     return null;
@@ -257,4 +258,15 @@ test('no soundcard on this Mac', async () => {
   const routing = new DanteRouting({ ...net, localAddresses: () => ['10.0.0.5'] });
   assert.equal(await routing.refresh(), null);
   assert.match(routing.status().message, /not on the Dante network/);
+});
+
+test('reaches the console through whichever of the Mac’s interfaces gets there', async () => {
+  // dLive Green: en6 (169.254.23.71) only sees the Mac itself; en0 (169.254.198.2) reaches the dLive.
+  const net = fakeNetwork({ consoleVia: '169.254.198.2' });
+  const routing = new DanteRouting({ ...net, localAddresses: () => ['169.254.23.71', '169.254.198.2'] });
+  const r = await routing.refresh();
+  assert.equal(r?.txToRx.get(36), 61);
+  const consoleQueries = net.sent.filter((q) => q.address === '169.254.184.138');
+  assert.equal(consoleQueries[0].bindAddress, '169.254.23.71');
+  assert.equal(consoleQueries.at(-1).bindAddress, '169.254.198.2');
 });
