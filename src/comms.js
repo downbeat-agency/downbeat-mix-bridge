@@ -36,6 +36,7 @@ export class Comms {
       consoleInputs: options.consoleInputs ?? (() => []),
       // () => Map(console input number -> Dante input number) or null when not known.
       dantePatch: options.dantePatch ?? (() => null),
+      routingNote: options.routingNote ?? (() => null),
       // Dante Virtual Soundcard carries 64 channels at 48 kHz.
       maxInput: options.maxInput ?? 64,
       maxChannels: options.maxChannels ?? 8,
@@ -101,7 +102,7 @@ export class Comms {
     const { state, message } = this.engine.status();
     return {
       state: ['ready', 'starting'].includes(state) ? state : 'failed',
-      message: message ?? null,
+      message: message ?? this.opts.routingNote() ?? null,
       engineVersion: this.opts.engineVersion?.() ?? null,
       channels: this.#channelState().channels.map((c) => ({ input: Number(c.id), name: c.name, error: c.error })),
       lines: this.lines.length,
