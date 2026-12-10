@@ -107,4 +107,24 @@ test('the check-in carries Comms, and a Comms change sends it again soon (a few 
   r.changed();
   await new Promise((res) => setTimeout(res, 40));
   assert.equal(calls.length, 3, 'the hourly limit holds');
+  assert.ok(r.changeTimer, 'the held change goes out later, when the hour frees a slot');
+  clearTimeout(r.changeTimer);
+});
+
+test('a change over the hourly limit is sent when a slot frees', async () => {
+  const { fetchImpl, calls } = service();
+  let now = 0;
+  const r = new StatusReporter({
+    rigName: 'Wing Pink', version: '0.8.4', fetchImpl, health: () => health(), now: () => now,
+    config: { changeDelayMs: 10, changesPerHour: 1 },
+  });
+  await r.report({ action: 'current', version: 'v0.8.4' }, null);
+  r.changed();
+  await new Promise((res) => setTimeout(res, 40));
+  assert.equal(calls.length, 2);
+  now = 3600_000 - 30;
+  r.changed();
+  assert.equal(calls.length, 2, 'not yet');
+  await new Promise((res) => setTimeout(res, 120));
+  assert.equal(calls.length, 3, 'sent once the hour since the last one is over');
 });
