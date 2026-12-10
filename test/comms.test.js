@@ -17,7 +17,10 @@ async function startRig({ commsOptions = {} } = {}) {
   let comms = null;
   const bridge = new Bridge(driver, { onConsoleLayout: () => comms?.consoleChanged() });
   comms = new Comms(engine, { rigName: 'Test rig', version: '9.9.9', consoleInputs: () => bridge.consoleInputs(), ...commsOptions });
-  const server = createServer();
+  const server = createServer((req, res) => {
+    if (comms.handleHttp(req, res)) return;
+    res.writeHead(404).end();
+  });
   attachWebSockets(server, { '/v1/mix': (c) => bridge.addConnection(c), '/v1/comms': (c) => comms.addConnection(c) });
   bridge.start();
   await comms.start();
@@ -27,6 +30,7 @@ async function startRig({ commsOptions = {} } = {}) {
   const clients = [];
   return {
     base,
+    http: `http://127.0.0.1:${server.address().port}`,
     bridge,
     comms,
     driver,
@@ -345,7 +349,7 @@ test('the megaphone pushes one input and its holder\'s notes to everyone, one ho
   try {
     const a = await rig.device({ personId: 'a', name: 'Ana' });
     const b = await rig.device({ personId: 'b', name: 'Ben' });
-    assert.deepEqual(a.welcome.features, ['megaphone']);
+    assert.deepEqual(a.welcome.features, ['megaphone', 'watch']);
     assert.equal(a.welcome.megaphone, null);
     a.send({ type: 'channels.set', inputs: [12] });
     await a.next('channels');
@@ -452,5 +456,74 @@ test('a choice saved as Dante numbers becomes console numbers once the patch is 
   } finally {
     await rig.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the watch reads the log over plain HTTP, waiting for the next line', async () => {
+  const rig = await startRig();
+  try {
+    const a = await rig.device();
+    a.send({ type: 'channels.set', inputs: [15] });
+    await a.next('channels');
+    rig.engine.say(15, 'Five minutes to doors');
+    await a.next('line');
+
+    const first = await (await fetch(`${rig.http}/v1/comms/feed`)).json();
+    assert.equal(first.rig, 'Test rig');
+    assert.deepEqual(first.lines.map((l) => l.text), ['Five minutes to doors']);
+    assert.deepEqual(first.channels.map((c) => c.id), ['15']);
+
+    // Nothing newer yet: the request is held until the next line arrives.
+    const started = Date.now();
+    const waiting = fetch(`${rig.http}/v1/comms/feed?after=${first.latest}&wait=10`).then((r) => r.json());
+    await sleep(100);
+    rig.engine.say(15, 'Standby for walk-in');
+    const next = await waiting;
+    assert.ok(Date.now() - started < 5000);
+    assert.deepEqual(next.lines.map((l) => l.text), ['Standby for walk-in']);
+    assert.equal(next.latest, next.lines[0].id);
+
+    // With nothing new, a short wait comes back empty.
+    const empty = await (await fetch(`${rig.http}/v1/comms/feed?after=${next.latest}&wait=0.2`)).json();
+    assert.deepEqual(empty.lines, []);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('a note sent from the watch reaches every device', async () => {
+  const rig = await startRig();
+  try {
+    const a = await rig.device();
+    const res = await fetch(`${rig.http}/v1/comms/note`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ personId: 'd1', name: 'Diego', text: "  Bride's five minutes late, hold the intro  " }),
+    });
+    assert.equal(res.status, 200);
+    const sent = await res.json();
+    assert.equal(sent.line.text, "Bride's five minutes late, hold the intro");
+    const seen = await a.next('line');
+    assert.equal(seen.line.author, 'Diego');
+    assert.equal(seen.line.kind, 'note');
+    assert.equal(seen.line.from, 'watch');
+
+    const empty = await fetch(`${rig.http}/v1/comms/note`, { method: 'POST', body: JSON.stringify({ personId: 'd1', text: '   ' }) });
+    assert.equal(empty.status, 400);
+    const unknown = await fetch(`${rig.http}/v1/comms/nope`);
+    assert.equal(unknown.status, 404);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('the watch needs the rig token when the rig has one', async () => {
+  const rig = await startRig({ commsOptions: { sharedToken: 'green' } });
+  try {
+    assert.equal((await fetch(`${rig.http}/v1/comms/feed`)).status, 401);
+    const ok = await fetch(`${rig.http}/v1/comms/feed`, { headers: { 'x-rig-token': 'green' } });
+    assert.equal(ok.status, 200);
+  } finally {
+    await rig.close();
   }
 });

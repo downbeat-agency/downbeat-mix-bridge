@@ -107,3 +107,10 @@ The words come from a speech engine on the rig's Mac ([Coms Log](https://github.
 - `engine` is `{ state, message }` with `state` `ready`, `starting` (loading the speech model) or `failed` (`message` says why: Coms Log is not running, Dante Virtual Soundcard was not found, …).
 
 Lines appear when the person stops talking (the engine transcribes a whole utterance, up to 20 seconds). A line from an input that has been switched off is dropped. The log is kept in memory on the bridge (500 lines) and by Coms Log on the Mac (30 days, per day).
+
+### The Apple Watch (plain HTTP, from 0.9.0)
+
+watchOS does not let an ordinary app hold a WebSocket open, so the watch uses two plain HTTP requests on the same port. The welcome's `features` lists `watch` on bridges that have them. Send the rig token in the `x-rig-token` header when the rig has one (otherwise 401).
+
+- `GET /v1/comms/feed?after=<line id>&wait=<seconds>` returns `{ rig, engine, channels: [{ id, name, color }], megaphone, lines, latest }`. Without `after` it returns the last 30 lines. With `after`, only newer lines (up to 50); when there are none, the request is held up to `wait` seconds (at most 25) and answered as soon as a line arrives, or empty when the wait runs out. Ask again with `after=latest`.
+- `POST /v1/comms/note` with `{ personId, name, text }` adds a typed note to the log, the same as a device's `note` (text trimmed, at most 280 characters). Every device gets it as a `line` with `kind: "note"`, `author` and `from: "watch"`. Answers `{ ok: true, line }`, or 400 when there is no person or no text.
