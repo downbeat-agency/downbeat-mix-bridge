@@ -82,7 +82,8 @@ const comms =
         sharedToken: config.sharedToken ?? null,
         consoleInputs: () => bridge.consoleInputs(),
         dantePatch: () => composePatch(bridge.dantePatch(), danteRouting?.routing()?.txToRx ?? null),
-        routingNote: () => (danteRouting && !danteRouting.routing() && danteRouting.status().message ? `Could not read this Mac’s Dante routing (${danteRouting.status().message}), so input N is assumed to arrive on Dante N` : null),
+        // A Wing (Pink) has no Dante, so there is no Dante routing to read or warn about.
+        routingNote: () => (danteRouting && bridge.state?.model !== 'wing' && !danteRouting.routing() && danteRouting.status().message ? `Could not read this Mac’s Dante routing (${danteRouting.status().message}), so input N is assumed to arrive on Dante N` : null),
         maxInput: commsConfig.maxInput,
         maxChannels: commsConfig.maxChannels,
         engineVersion: () => commsRunner?.status().version ?? null,
