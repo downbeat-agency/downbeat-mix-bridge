@@ -97,6 +97,7 @@ const server = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ ...bridge.health(), comms: comms ? { ...comms.health(), runner: commsRunner?.status() ?? null, danteRouting: danteRouting?.status() ?? null } : null }));
   }
+  if (comms?.handleHttp(req, res)) return;
   res.writeHead(404).end();
 });
 attachWebSockets(server, {

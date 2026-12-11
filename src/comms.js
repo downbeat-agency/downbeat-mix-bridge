@@ -55,6 +55,7 @@ export class Comms {
     this.talking = [];
     this.lastDeviceAt = 0;
     this.megaphone = null; // { session, by, input } while someone is pushing to everyone
+    this.waiters = new Set(); // watch requests held open until a newer line arrives
 
     engine.on('lines', (lines) => this.#onLines(lines));
     engine.on('talking', (ids) => this.#onTalking(ids));
@@ -83,6 +84,7 @@ export class Comms {
 
   stop() {
     clearInterval(this.heartbeatTimer);
+    for (const w of [...this.waiters]) this.#answerWaiter(w);
     this.engine.stop();
     for (const s of this.sessions.values()) s.conn.close(1001, 'bridge stopping');
   }
@@ -212,7 +214,7 @@ export class Comms {
       rig: this.opts.rigName,
       engine: this.#engineWire(),
       maxChannels: this.opts.maxChannels,
-      features: ['megaphone'],
+      features: ['megaphone', 'watch'],
       megaphone: this.megaphone,
       ...this.#channelState(),
       lines: this.lines.slice(-BACKLOG),
@@ -245,6 +247,95 @@ export class Comms {
     if (this.megaphone?.session === session.id) line.push = true;
     this.#keep(line);
     this.#broadcast({ type: 'line', line, session: session.id });
+  }
+
+  // --- the watch (plain HTTP) -----------------------------------------------
+  //
+  // watchOS does not let an ordinary app hold a WebSocket open, so the Apple Watch reads
+  // the log by asking for lines newer than the last one it has (held open up to `wait`
+  // seconds until one arrives) and sends dictated notes with a POST.
+  //   GET  /v1/comms/feed?after=<line id>&wait=<seconds>
+  //   POST /v1/comms/note   { personId, name, text }
+  // Both take the rig token in `x-rig-token` when the rig has one.
+
+  /** Answers a request under /v1/comms/. Returns false for any other path. */
+  handleHttp(req, res) {
+    const url = new URL(req.url, 'http://bridge');
+    if (!url.pathname.startsWith('/v1/comms/')) return false;
+    const reply = (status, body) => {
+      if (res.writableEnded) return;
+      res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(body));
+    };
+    if (this.opts.sharedToken && req.headers['x-rig-token'] !== this.opts.sharedToken) {
+      reply(401, { error: 'unauthorized', message: 'Wrong rig token' });
+      return true;
+    }
+    if (url.pathname === '/v1/comms/feed' && req.method === 'GET') {
+      const afterText = url.searchParams.get('after');
+      const after = afterText === null || afterText === '' ? null : Number(afterText);
+      const wait = Math.min(Math.max(Number(url.searchParams.get('wait')) || 0, 0), 25);
+      const waiter = { after, reply, timer: null };
+      if (after === null || wait === 0 || this.#linesAfter(after).length) {
+        this.#answerWaiter(waiter);
+      } else {
+        waiter.timer = setTimeout(() => this.#answerWaiter(waiter), wait * 1000);
+        waiter.timer.unref?.();
+        this.waiters.add(waiter);
+        res.on('close', () => {
+          clearTimeout(waiter.timer);
+          this.waiters.delete(waiter);
+        });
+      }
+      return true;
+    }
+    if (url.pathname === '/v1/comms/note' && req.method === 'POST') {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => {
+        body += chunk;
+        if (body.length > 8192) req.destroy();
+      });
+      req.on('end', () => {
+        let msg;
+        try {
+          msg = JSON.parse(body);
+        } catch {
+          return reply(400, { error: 'bad_json', message: 'Body was not valid JSON' });
+        }
+        if (typeof msg?.personId !== 'string' || !msg.personId) return reply(400, { error: 'bad_message', message: 'personId is required' });
+        const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, 280) : '';
+        if (!text) return reply(400, { error: 'bad_message', message: 'A note needs text' });
+        const author = typeof msg.name === 'string' && msg.name.trim() ? msg.name.trim().slice(0, 80) : 'Someone';
+        const line = { id: this.nextLineId++, ch: 'note', ts: Date.now() / 1000, text, kind: 'note', author, from: 'watch' };
+        this.#keep(line);
+        this.#broadcast({ type: 'line', line });
+        this.opts.log(`comms: ${author} sent a note from the watch`);
+        reply(200, { ok: true, line });
+      });
+      return true;
+    }
+    reply(404, { error: 'not_found', message: 'Unknown Comms path' });
+    return true;
+  }
+
+  #linesAfter(after) {
+    return this.lines.filter((l) => l.id > after);
+  }
+
+  #answerWaiter(waiter) {
+    clearTimeout(waiter.timer);
+    this.waiters.delete(waiter);
+    // A first request (no `after`) gets the recent log; later ones only what is new.
+    const lines = waiter.after === null ? this.lines.slice(-30) : this.#linesAfter(waiter.after).slice(-50);
+    waiter.reply(200, {
+      rig: this.opts.rigName,
+      engine: this.#engineWire(),
+      channels: this.#channelState().channels.map(({ id, name, color }) => ({ id, name, color })),
+      megaphone: this.megaphone ? { by: this.megaphone.by, input: this.megaphone.input } : null,
+      lines,
+      latest: this.lines.length ? this.lines[this.lines.length - 1].id : 0,
+    });
   }
 
   #setMegaphone(session, msg) {
@@ -303,6 +394,7 @@ export class Comms {
   #keep(line) {
     this.lines.push(line);
     if (this.lines.length > MAX_LINES) this.lines.splice(0, this.lines.length - MAX_LINES);
+    for (const w of [...this.waiters]) this.#answerWaiter(w);
   }
 
   #pushToEngine() {
