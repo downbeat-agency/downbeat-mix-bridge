@@ -76,7 +76,7 @@ const danteRouting =
 const comms =
   commsConfig.enabled === false
     ? null
-    : new Comms(driverName === 'fake' ? new FakeCommsEngine() : new ComsLogEngine({ url: commsConfig.engineUrl, device: commsConfig.device, gateDb: commsConfig.gateDb, model: commsConfig.model, absentMessage: () => commsRunner?.absentMessage() ?? null, log }), {
+    : new Comms(driverName === 'fake' ? new FakeCommsEngine() : new ComsLogEngine({ url: commsConfig.engineUrl, device: commsConfig.device, gateDb: commsConfig.gateDb, followNoise: commsConfig.followNoise, model: commsConfig.model, absentMessage: () => commsRunner?.absentMessage() ?? null, log }), {
         rigName,
         version,
         sharedToken: config.sharedToken ?? null,

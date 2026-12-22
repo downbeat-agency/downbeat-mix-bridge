@@ -4,8 +4,9 @@
 // web API (127.0.0.1 only). The bridge never touches audio itself.
 //
 // Coms Log API used here (0.2.x): GET / (the page carries a token for changes),
-// GET /api/feed?since=<seq>, GET /api/state, GET /api/devices, POST /api/settings.
+// GET /api/feed?since=<seq>, GET /api/state, GET /api/devices, POST /api/settings, POST /api/gate.
 import { EventEmitter } from 'node:events';
+import { GateTracker, ordinaryGate } from './gateTracker.js';
 
 const TOKEN_RE = /"token"\s*:\s*"([^"]+)"/;
 const PROMPT = 'Talkback at a live music event. The music director calls cues, song names and solos to the band and the sound crew.';
@@ -23,7 +24,10 @@ export class ComsLogEngine extends EventEmitter {
     this.deviceMatch = new RegExp(options.device ?? 'dante virtual soundcard|^dvs\\b', 'i');
     this.gateDb = options.gateDb ?? -45;
     this.model = options.model ?? null;
-    this.pollMs = options.pollMs ?? 400;
+    this.pollMs = options.pollMs ?? 150;
+    // Lift a channel's gate over steady noise so its lines still end (gateTracker.js).
+    this.followNoise = options.followNoise ?? true;
+    this.gates = new Map(); // channel id -> GateTracker
     this.deadAfterMs = options.deadAfterMs ?? 30 * 1000;
     this.retryMs = options.retryMs ?? Math.max(this.pollMs, 5000);
     this.fetch = options.fetch ?? globalThis.fetch;
@@ -123,6 +127,8 @@ export class ComsLogEngine extends EventEmitter {
     const want = channels.map((c) => `${c.id}:${c.channel}:${c.device}:true`);
     const body = {};
     if (want.join('|') !== current.join('|')) body.channels = channels;
+    // Not following noise (any more): put back every gate that was moved.
+    else if (!this.followNoise && (state.channels ?? []).some((c) => ordinaryGate(c.gate_db) !== null)) body.channels = channels;
     if (state.settings && state.settings.prompt !== PROMPT) body.prompt = PROMPT;
     if (this.model && state.settings && state.settings.model !== this.model) body.model = this.model;
     if (Object.keys(body).length) {
@@ -136,12 +142,49 @@ export class ComsLogEngine extends EventEmitter {
       if (body.channels) this.log(`comms: engine now listens to inputs ${channels.map((c) => c.channel).join(', ') || 'none'}`);
     }
     this.applied = want.join('|');
+    this.#readGates(body.channels ?? state.channels ?? []);
   }
 
-  // A gate someone tuned in Coms Log for this input is kept.
+  // A gate someone tuned in Coms Log for this input is kept, also when this bridge moved it since.
   #gateFor(state, number) {
     const existing = (state.channels ?? []).find((c) => c.id === String(number));
-    return typeof existing?.gate_db === 'number' ? existing.gate_db : this.gateDb;
+    return typeof existing?.gate_db === 'number' ? ordinaryGate(existing.gate_db) ?? existing.gate_db : this.gateDb;
+  }
+
+  // What each channel's gate is now, and the ordinary gate it goes back to.
+  #readGates(channels) {
+    const wanted = new Set(this.wanted.map((c) => String(c.number)));
+    for (const id of this.gates.keys()) if (!wanted.has(id)) this.gates.delete(id);
+    for (const { id, gate_db: gate } of channels) {
+      if (!wanted.has(id) || typeof gate !== 'number') continue;
+      const tracker = this.gates.get(id);
+      if (tracker?.gate !== gate) this.gates.set(id, new GateTracker(ordinaryGate(gate) ?? gate, gate));
+    }
+  }
+
+  async #followNoise(levels) {
+    if (!this.followNoise) return;
+    for (const [id, tracker] of this.gates) {
+      const reading = levels[id];
+      if (!reading || reading.error) continue;
+      const gate = tracker.observe(reading.level, reading.speaking === true, Date.now());
+      if (gate === null) continue;
+      try {
+        const res = await this.fetch(this.url + '/api/gate', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-comslog-token': this.token },
+          body: JSON.stringify({ ch: id, gate_db: gate }),
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!res.ok) throw new Error(`gate answered ${res.status}`);
+        this.log(`comms: gate for input ${id} is now ${Math.round(gate)} dB (${gate === tracker.base ? 'back to normal' : 'following the noise in the mic'})`);
+      } catch (err) {
+        // Lines keep coming with the old gate; read back what it really is and go on.
+        this.log(`comms: could not move the gate for input ${id}: ${err.message}`);
+        this.gates.delete(id);
+        this.applied = null;
+      }
+    }
   }
 
   async #poll() {
@@ -176,6 +219,7 @@ export class ComsLogEngine extends EventEmitter {
     if (dead && Date.now() - this.deadSince >= this.deadAfterMs) {
       for (const [k] of read) this.channelErrors[k] ??= NO_SIGNAL;
     }
+    await this.#followNoise(levels);
     this.#setTalking(Object.entries(levels).filter(([, v]) => v?.speaking).map(([k]) => k));
 
     const engine = feed.engine ?? {};

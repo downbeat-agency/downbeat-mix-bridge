@@ -271,7 +271,10 @@ export class Comms {
   #greetWithBanner(session, knownRev) {
     const setting = this.#setting(session);
     if (!setting || session.banner === null) return;
-    if (knownRev === setting.rev && session.banner !== setting.on) this.#keepOwnChoice(session);
+    if (knownRev === setting.rev && session.banner !== setting.on) {
+      this.#keepOwnChoice(session);
+      return this.#tellPerson(session);
+    }
     this.#sendBanner(session);
   }
 
@@ -282,7 +285,7 @@ export class Comms {
     const setting = this.#setting(session);
     if (setting && setting.on !== msg.on) {
       this.#keepOwnChoice(session);
-      for (const s of this.sessions.values()) if (s.event === session.event && s.keys.some((k) => session.keys.includes(k))) this.#sendBanner(s);
+      this.#tellPerson(session);
     }
     this.#usersChanged();
   }
@@ -290,8 +293,24 @@ export class Comms {
   #keepOwnChoice(session) {
     const people = this.events.get(session.event).people;
     const next = { on: session.banner, rev: this.#nextRev() };
-    for (const key of session.keys) if (people.has(key)) people.set(key, next);
+    for (const key of this.#allKeys(session.keys)) people.set(key, next);
     this.#save();
+  }
+
+  /** Every device of this person on the same event. */
+  #tellPerson(session) {
+    const keys = new Set(this.#allKeys(session.keys));
+    for (const s of this.sessions.values()) if (s.event === session.event && s.keys.some((k) => keys.has(k))) this.#sendBanner(s);
+  }
+
+  /** These ids plus every other id the devices here know the same people by. */
+  #allKeys(keys) {
+    const all = new Set(keys);
+    for (let size = 0; size !== all.size; ) {
+      size = all.size;
+      for (const s of this.sessions.values()) if (s.keys.some((k) => all.has(k))) for (const k of s.keys) all.add(k);
+    }
+    return [...all];
   }
 
   #watchUsers(session, msg) {
@@ -306,8 +325,9 @@ export class Comms {
     const people = personKeys(msg.people);
     if (people.length > MAX_PEOPLE) return this.#error(session, 'too_many', `At most ${MAX_PEOPLE} people at once`);
     if (people.length && typeof msg.on !== 'boolean') return this.#error(session, 'bad_message', 'on must be true or false');
+    const everyId = this.#allKeys(people);
     const entry = this.events.get(event) ?? { mics: [], people: new Map(), at: 0 };
-    const changed = new Set(people);
+    const changed = new Set(everyId);
     // One change is one number, so a person under two ids does not end up with two answers.
     const rev = this.#nextRev();
     if (Array.isArray(msg.mics)) {
@@ -321,7 +341,7 @@ export class Comms {
         }
       }
     }
-    for (const key of people) entry.people.set(key, { on: msg.on, rev });
+    for (const key of everyId) entry.people.set(key, { on: msg.on, rev });
     entry.at = Date.now();
     this.events.delete(event);
     this.events.set(event, entry); // newest last
