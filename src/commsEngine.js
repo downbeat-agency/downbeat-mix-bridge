@@ -6,7 +6,7 @@
 // Coms Log API used here (0.2.x): GET / (the page carries a token for changes),
 // GET /api/feed?since=<seq>, GET /api/state, GET /api/devices, POST /api/settings, POST /api/gate.
 import { EventEmitter } from 'node:events';
-import { GateTracker, isTrackedGate } from './gateTracker.js';
+import { GateTracker, ordinaryGate } from './gateTracker.js';
 
 const TOKEN_RE = /"token"\s*:\s*"([^"]+)"/;
 const PROMPT = 'Talkback at a live music event. The music director calls cues, song names and solos to the band and the sound crew.';
@@ -127,6 +127,8 @@ export class ComsLogEngine extends EventEmitter {
     const want = channels.map((c) => `${c.id}:${c.channel}:${c.device}:true`);
     const body = {};
     if (want.join('|') !== current.join('|')) body.channels = channels;
+    // Not following noise (any more): put back every gate that was moved.
+    else if (!this.followNoise && (state.channels ?? []).some((c) => ordinaryGate(c.gate_db) !== null)) body.channels = channels;
     if (state.settings && state.settings.prompt !== PROMPT) body.prompt = PROMPT;
     if (this.model && state.settings && state.settings.model !== this.model) body.model = this.model;
     if (Object.keys(body).length) {
@@ -143,10 +145,10 @@ export class ComsLogEngine extends EventEmitter {
     this.#readGates(body.channels ?? state.channels ?? []);
   }
 
-  // A gate someone tuned in Coms Log for this input is kept; one this bridge moved is not.
+  // A gate someone tuned in Coms Log for this input is kept, also when this bridge moved it since.
   #gateFor(state, number) {
     const existing = (state.channels ?? []).find((c) => c.id === String(number));
-    return typeof existing?.gate_db === 'number' && !isTrackedGate(existing.gate_db) ? existing.gate_db : this.gateDb;
+    return typeof existing?.gate_db === 'number' ? ordinaryGate(existing.gate_db) ?? existing.gate_db : this.gateDb;
   }
 
   // What each channel's gate is now, and the ordinary gate it goes back to.
@@ -156,9 +158,7 @@ export class ComsLogEngine extends EventEmitter {
     for (const { id, gate_db: gate } of channels) {
       if (!wanted.has(id) || typeof gate !== 'number') continue;
       const tracker = this.gates.get(id);
-      const byHand = !isTrackedGate(gate);
-      if (!tracker) this.gates.set(id, new GateTracker(byHand ? gate : this.gateDb, gate));
-      else if (tracker.gate !== gate) this.gates.set(id, new GateTracker(byHand ? gate : tracker.base, gate));
+      if (tracker?.gate !== gate) this.gates.set(id, new GateTracker(ordinaryGate(gate) ?? gate, gate));
     }
   }
 

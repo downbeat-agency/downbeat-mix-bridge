@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { GateTracker, isTrackedGate } from '../src/gateTracker.js';
+import { GateTracker, ordinaryGate } from '../src/gateTracker.js';
 
 // Coms Log 0.2.2's gate, on 100 ms blocks: a line ends after 0.8 s under the gate, or at 20 s.
 function run(levels, { follow = true, base = -45, readEvery = 150 } = {}) {
@@ -69,6 +69,12 @@ test('the gate comes back down when the noise stops', () => {
 test('it never climbs out of reach of a voice, and its own values are recognisable', () => {
   const { gate } = run(noise(40, -12));
   assert.ok(gate <= -18, `gate ${gate}`);
-  assert.ok(isTrackedGate(gate));
-  for (const db of [-45, -52, -40.5, -33.3]) assert.ok(!isTrackedGate(db));
+  for (const base of [-80, -52, -45, -10.6]) {
+    const tracker = new GateTracker(base, base);
+    let moved = null;
+    for (let t = 0; t < 8000 && moved === null; t += 150) moved = tracker.observe(-19 + (base < -20 ? -5 : 5), false, t);
+    if (moved !== null) assert.equal(ordinaryGate(JSON.parse(JSON.stringify(moved))), Math.round(base));
+  }
+  assert.equal(ordinaryGate(gate), -45);
+  for (const db of [-45, -52, -40.5, -33.3, -33.75, -40.25]) assert.equal(ordinaryGate(db), null);
 });

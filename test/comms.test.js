@@ -739,3 +739,40 @@ test('the engine client lifts the gate over steady noise and puts it back, keepi
     await cl.close();
   }
 });
+
+test('a hand-set gate survives being moved, a new input and a restart; turning the noise part off puts it back', async () => {
+  const cl = await startComsLog();
+  cl.channels = [{ id: '33', name: 'MD TB', device: 'x', channel: 33, gate_db: -52, enabled: true }];
+  const gate = () => cl.channels.find((c) => c.id === '33')?.gate_db;
+  const start = (options = {}) => {
+    const engine = new ComsLogEngine({ url: cl.url, pollMs: 20, retryMs: 20, ...options });
+    engine.setChannels([{ number: 33, name: 'MD TB' }]);
+    engine.start();
+    return engine;
+  };
+  let engine = start();
+  try {
+    await until(() => cl.channels[0].device !== 'x');
+    cl.levels = { 33: { level: -47, speaking: false, error: null } };
+    await until(() => gate() > -45, 4000);
+    cl.levels = {};
+    engine.setChannels([{ number: 33, name: 'MD TB' }, { number: 36, name: 'Prod.TB' }]);
+    await until(() => cl.channels.length === 2);
+    assert.equal(gate(), -52);
+
+    cl.levels = { 33: { level: -47, speaking: false, error: null } };
+    await until(() => gate() > -45, 4000);
+    engine.stop();
+    cl.levels = {};
+    const off = start({ followNoise: false });
+    engine = off;
+    off.setChannels([{ number: 33, name: 'MD TB' }, { number: 36, name: 'Prod.TB' }]);
+    await until(() => gate() === -52);
+    cl.levels = { 33: { level: -47, speaking: false, error: null } };
+    await sleep(1300);
+    assert.equal(gate(), -52);
+  } finally {
+    engine.stop();
+    await cl.close();
+  }
+});

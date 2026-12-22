@@ -16,11 +16,17 @@ const STUCK_MS = 4000;
 const QUIET_WINDOW_MS = 5000;
 const QUIET_MIN_MS = 1000;
 const HOLD_MS = 1000; // between changes
-// Marks a gate as ours when it is read back after a restart, so it is never taken for one
-// somebody set by hand in Coms Log.
+// Coms Log keeps only one number per gate. Ours end in .250xx, where xx is the ordinary gate
+// to go back to (-39.74948 is about -40, from -52), so after a restart a moved gate is
+// not taken for one somebody set by hand, and a hand-set one is not forgotten.
 const MARK = 0.25;
+const BASE_STEP = 1e-5;
 
-export const isTrackedGate = (db) => Math.abs(db - (Math.floor(db) + MARK)) < 0.001;
+/** The ordinary gate behind a gate this file moved, or null for any other gate. */
+export function ordinaryGate(db) {
+  const base = Math.round((db - Math.floor(db) - MARK) / BASE_STEP);
+  return base >= 10 && base <= 80 ? -base : null;
+}
 
 const percentile = (values, p) => {
   const sorted = [...values].sort((a, b) => a - b);
@@ -61,7 +67,7 @@ export class GateTracker {
   }
 
   #move(target, now, onlyUp) {
-    const next = target <= this.base ? this.base : Math.floor(Math.min(target, MAX_DB - 1)) + MARK;
+    const next = target <= this.base ? this.base : Math.floor(Math.min(target, MAX_DB - 1)) + MARK - Math.round(this.base) * BASE_STEP;
     if (onlyUp && next <= this.gate) return null;
     if (next === this.gate || (Math.abs(next - this.gate) < STEP_DB && next !== this.base)) return null;
     this.gate = next;
