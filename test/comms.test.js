@@ -349,7 +349,7 @@ test('the megaphone pushes one input and its holder\'s notes to everyone, one ho
   try {
     const a = await rig.device({ personId: 'a', name: 'Ana' });
     const b = await rig.device({ personId: 'b', name: 'Ben' });
-    assert.deepEqual(a.welcome.features, ['megaphone', 'watch']);
+    assert.deepEqual(a.welcome.features, ['megaphone', 'watch', 'users']);
     assert.equal(a.welcome.megaphone, null);
     a.send({ type: 'channels.set', inputs: [12] });
     await a.next('channels');
@@ -523,6 +523,154 @@ test('the watch needs the rig token when the rig has one', async () => {
     assert.equal((await fetch(`${rig.http}/v1/comms/feed`)).status, 401);
     const ok = await fetch(`${rig.http}/v1/comms/feed`, { headers: { 'x-rig-token': 'green' } });
     assert.equal(ok.status, 200);
+  } finally {
+    await rig.close();
+  }
+});
+
+const EVENT = 'event-1';
+const musician = (personId, name, extra = {}) => ({ personId, name, event: EVENT, banner: false, ...extra });
+
+test('production turns musicians on and off, and each device is told with the mics to show', async () => {
+  const rig = await startRig();
+  try {
+    const prod = await rig.device({ personId: 'prod', name: 'Prod', event: EVENT, banner: false });
+    prod.send({ type: 'users.watch', event: EVENT });
+    await prod.next('users');
+    const sax = await rig.device(musician('sax', 'Casey'));
+    const list = await prod.next('users');
+    assert.deepEqual(list.users.find((u) => u.ids.includes('sax')), { ids: ['sax'], name: 'Casey', connected: true, canSwitch: true, on: false });
+
+    prod.send({ type: 'users.set', event: EVENT, people: ['sax', 'bass'], on: true, mics: ['33'] });
+    const told = await sax.next('banner');
+    assert.equal(told.on, true);
+    assert.deepEqual(told.mics, ['33']);
+    const after = await prod.next('users');
+    assert.deepEqual(after.mics, ['33']);
+    const bass = after.users.find((u) => u.ids.includes('bass'));
+    assert.equal(bass.connected, false);
+    assert.equal(bass.on, true);
+
+    // Someone set before they arrived gets it as they join.
+    const late = await rig.device(musician('bass', 'Morgan'));
+    assert.equal((await late.next('banner')).on, true);
+
+    // Changing the mics reaches everyone already set, without changing who is on.
+    prod.send({ type: 'users.set', event: EVENT, people: ['bass'], on: false });
+    assert.equal((await late.next('banner')).on, false);
+    prod.send({ type: 'users.set', event: EVENT, mics: ['33', '36'] });
+    const a = await sax.next('banner');
+    assert.deepEqual([a.on, a.mics], [true, ['33', '36']]);
+    assert.equal((await late.next('banner')).on, false);
+  } finally {
+    await rig.close();
+  }
+});
+
+test("a musician's own switch wins, on the rig or while away", async () => {
+  const rig = await startRig();
+  try {
+    const prod = await rig.device({ personId: 'prod', name: 'Prod', event: EVENT, banner: false });
+    const sax = await rig.device(musician('sax', 'Casey'));
+    prod.send({ type: 'users.watch', event: EVENT });
+    prod.send({ type: 'users.set', event: EVENT, people: ['sax'], on: true });
+    await sax.next('banner');
+    sax.send({ type: 'banner.set', on: false });
+    const back = await sax.next('banner');
+    assert.equal(back.on, false);
+    await sleep(30);
+    assert.equal(prod.drain('users').at(-1).users.find((u) => u.ids.includes('sax')).on, false);
+
+    // Turned on again while off the rig: it knew the last setting, so its own choice is newer.
+    sax.close();
+    const again = await rig.device(musician('sax', 'Casey', { banner: true, bannerRev: back.rev }));
+    assert.equal((await again.next('banner')).on, true);
+
+    // Production changed it while they were away: production's choice is newer.
+    again.close();
+    prod.send({ type: 'users.set', event: EVENT, people: ['sax'], on: false });
+    await sleep(30);
+    const third = await rig.device(musician('sax', 'Casey', { banner: true, bannerRev: back.rev }));
+    assert.equal((await third.next('banner')).on, false);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('a setting belongs to its event, and a device too old to be switched is left alone', async () => {
+  const rig = await startRig();
+  try {
+    const prod = await rig.device({ personId: 'prod', name: 'Prod', event: EVENT, banner: false });
+    const other = await rig.device(musician('sax', 'Casey', { event: 'event-2' }));
+    const old = await rig.device({ personId: 'drums', name: 'Sam' });
+    prod.send({ type: 'users.set', event: EVENT, people: ['sax', 'drums'], on: true });
+    prod.send({ type: 'users.watch', event: EVENT });
+    const { users } = await prod.next('users');
+    const by = (id) => users.find((u) => u.ids.includes(id));
+    assert.equal(by('sax').connected, false);
+    assert.deepEqual([by('drums').connected, by('drums').canSwitch], [true, false]);
+    await sleep(30);
+    assert.equal(other.drain('banner').length, 0);
+    assert.equal(old.drain('banner').length, 0);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('user settings survive a bridge restart, next to the chosen inputs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'comms-users-'));
+  const storeFile = join(dir, 'comms.json');
+  try {
+    const first = await startRig({ commsOptions: { storeFile } });
+    const prod = await first.device({ personId: 'prod', name: 'Prod', event: EVENT, banner: false });
+    prod.send({ type: 'channels.set', inputs: [12] });
+    await prod.next('channels');
+    prod.send({ type: 'users.set', event: EVENT, people: ['sax'], on: true, mics: ['12'] });
+    await sleep(60);
+    await first.close();
+    const second = await startRig({ commsOptions: { storeFile } });
+    try {
+      const sax = await second.device(musician('sax', 'Casey'));
+      assert.deepEqual(sax.welcome.channels.map((c) => c.id), ['12']);
+      const told = await sax.next('banner');
+      assert.deepEqual([told.on, told.mics], [true, ['12']]);
+    } finally {
+      await second.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('bad user messages are refused', async () => {
+  const rig = await startRig();
+  try {
+    const d = await rig.device();
+    d.send({ type: 'users.set', people: ['x'], on: true });
+    assert.equal((await d.next('error')).code, 'bad_message');
+    d.send({ type: 'users.set', event: EVENT, people: ['x'] });
+    assert.equal((await d.next('error')).code, 'bad_message');
+    d.send({ type: 'banner.set', on: 'yes' });
+    assert.equal((await d.next('error')).code, 'bad_message');
+  } finally {
+    await rig.close();
+  }
+});
+
+test('a person known by two ids is one person, however the ids are written', async () => {
+  const rig = await startRig();
+  try {
+    const prod = await rig.device({ personId: 'prod', name: 'Prod', event: EVENT, banner: false });
+    prod.send({ type: 'users.set', event: EVENT, people: ['AB-12', 'cd34'], on: true });
+    const sax = await rig.device(musician('zz-9', 'Casey', { ids: ['ab12'] }));
+    assert.equal((await sax.next('banner')).on, true);
+    prod.send({ type: 'users.watch', event: EVENT });
+    const { users } = await prod.next('users');
+    const casey = users.filter((u) => u.ids.includes('ab12'));
+    assert.equal(casey.length, 1);
+    assert.deepEqual([casey[0].ids, casey[0].on], [['zz9', 'ab12'], true]);
+    sax.send({ type: 'banner.set', on: false });
+    assert.equal((await sax.next('banner')).on, false);
   } finally {
     await rig.close();
   }

@@ -15,12 +15,30 @@
 // - The megaphone: one person at a time may push one input (their "Comms Mic") and their
 //   typed notes to every device, whatever each device has chosen to show. Those lines carry
 //   `push: true`. Anyone may turn it off; it ends when its holder disconnects.
+// - Users: anyone on Comms can turn a musician's Comms banner on or off, and pick the mics
+//   those banners show, for one event. The rig keeps those settings, tells the musician's devices
+//   when they are (or next come) on the rig, and lets the musician's own switch win if they
+//   touch it later.
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
 export const COMMS_PROTOCOL_VERSION = 1;
 const MAX_LINES = 500;
 const BACKLOG = 200;
+const MAX_EVENTS = 12;
+const MAX_PEOPLE = 200;
+
+function eventId(value) {
+  const id = typeof value === 'string' ? value.trim() : '';
+  return id && id.length <= 200 ? id : null;
+}
+
+/** Person ids as compared here: no dashes, lower case (the same id is written both ways). */
+function personKeys(list) {
+  if (!Array.isArray(list)) return [];
+  const keys = list.map((v) => (typeof v === 'string' ? v.trim().replaceAll('-', '').toLowerCase() : ''));
+  return [...new Set(keys.filter((k) => k && k.length <= 200))];
+}
 
 export class Comms {
   /**
@@ -55,6 +73,8 @@ export class Comms {
     this.talking = [];
     this.lastDeviceAt = 0;
     this.megaphone = null; // { session, by, input } while someone is pushing to everyone
+    this.events = new Map(); // event id -> { mics: [channel ids], people: Map(person id -> { on, rev }), at }
+    this.lastRev = 0;
     this.waiters = new Set(); // watch requests held open until a newer line arrives
 
     engine.on('lines', (lines) => this.#onLines(lines));
@@ -72,6 +92,7 @@ export class Comms {
         if (Array.isArray(saved.inputs)) this.selected = this.#clean(saved.inputs);
         // Before 0.8.1 the saved numbers were Dante inputs; see #adoptConsoleNumbers.
         this.savedAsDante = saved.by !== 'console';
+        this.#loadEvents(saved.events);
       } catch {
         // First run: nothing chosen yet.
       }
@@ -151,7 +172,12 @@ export class Comms {
   }
 
   #save() {
-    if (this.opts.storeFile) writeFile(this.opts.storeFile, JSON.stringify({ inputs: this.selected, by: 'console' }) + '\n').catch(() => {});
+    if (!this.opts.storeFile) return;
+    const saved = { inputs: this.selected, by: this.savedAsDante ? undefined : 'console' };
+    if (this.events.size) saved.events = this.#eventsForFile();
+    const text = JSON.stringify(saved) + '\n';
+    // One write at a time: quick taps must not land in the file out of order.
+    this.saving = (this.saving ?? Promise.resolve()).then(() => writeFile(this.opts.storeFile, text)).catch(() => {});
   }
 
   /** The Dante input that carries a console input, or null when it does not reach this Mac. */
@@ -163,7 +189,7 @@ export class Comms {
   // --- devices -------------------------------------------------------------
 
   addConnection(conn) {
-    const session = { id: randomUUID(), conn, personId: null, name: null };
+    const session = { id: randomUUID(), conn, personId: null, name: null, keys: [], event: null, banner: null, watching: null };
     this.sessions.set(session.id, session);
     this.lastDeviceAt = Date.now();
     conn.on('message', (text) => this.#onMessage(session, text));
@@ -172,6 +198,7 @@ export class Comms {
       this.lastDeviceAt = Date.now();
       // The megaphone does not outlive the person holding it.
       if (this.megaphone?.session === session.id) this.#endMegaphone(`${session.name ?? 'its holder'} left`);
+      if (session.personId) this.#usersChanged();
     });
   }
 
@@ -193,6 +220,12 @@ export class Comms {
         return this.#note(session, msg);
       case 'megaphone.set':
         return this.#setMegaphone(session, msg);
+      case 'banner.set':
+        return this.#bannerChanged(session, msg);
+      case 'users.watch':
+        return this.#watchUsers(session, msg);
+      case 'users.set':
+        return this.#setUsers(session, msg);
       default:
         return this.#error(session, 'bad_message', `Unknown type ${msg.type}`);
     }
@@ -206,6 +239,9 @@ export class Comms {
     if (typeof msg.personId !== 'string' || !msg.personId) return this.#error(session, 'bad_message', 'personId is required');
     session.personId = msg.personId;
     session.name = typeof msg.name === 'string' ? msg.name.slice(0, 80) : null;
+    session.keys = personKeys([msg.personId, ...(Array.isArray(msg.ids) ? msg.ids.slice(0, 8) : [])]);
+    session.event = eventId(msg.event);
+    session.banner = typeof msg.banner === 'boolean' ? msg.banner : null;
     this.#send(session, {
       type: 'welcome',
       protocol: COMMS_PROTOCOL_VERSION,
@@ -214,13 +250,148 @@ export class Comms {
       rig: this.opts.rigName,
       engine: this.#engineWire(),
       maxChannels: this.opts.maxChannels,
-      features: ['megaphone', 'watch'],
+      features: ['megaphone', 'watch', 'users'],
       megaphone: this.megaphone,
       ...this.#channelState(),
       lines: this.lines.slice(-BACKLOG),
     });
     if (this.talking.length) this.#send(session, { type: 'talking', channels: this.talking });
     this.opts.log(`comms: ${session.name ?? session.personId} joined`);
+    this.#greetWithBanner(session, msg.bannerRev);
+    this.#usersChanged();
+  }
+
+  // --- users (switching musicians' banners for one event) -------------------
+  //
+  // A person can go by more than one id (the event's list and their own sign-in may not
+  // use the same one), so a device says every id it knows (`session.keys`) and a setting
+  // may be kept under several. The newest one counts.
+
+  /** The setting for a person who just joined, unless they used their own switch while away. */
+  #greetWithBanner(session, knownRev) {
+    const setting = this.#setting(session);
+    if (!setting || session.banner === null) return;
+    if (knownRev === setting.rev && session.banner !== setting.on) this.#keepOwnChoice(session);
+    this.#sendBanner(session);
+  }
+
+  /** The musician used their own switch. It wins over what someone else set. */
+  #bannerChanged(session, msg) {
+    if (typeof msg.on !== 'boolean') return this.#error(session, 'bad_message', 'on must be true or false');
+    session.banner = msg.on;
+    const setting = this.#setting(session);
+    if (setting && setting.on !== msg.on) {
+      this.#keepOwnChoice(session);
+      for (const s of this.sessions.values()) if (s.event === session.event && s.keys.some((k) => session.keys.includes(k))) this.#sendBanner(s);
+    }
+    this.#usersChanged();
+  }
+
+  #keepOwnChoice(session) {
+    const people = this.events.get(session.event).people;
+    const next = { on: session.banner, rev: this.#nextRev() };
+    for (const key of session.keys) if (people.has(key)) people.set(key, next);
+    this.#save();
+  }
+
+  #watchUsers(session, msg) {
+    session.watching = eventId(msg.event);
+    if (session.watching) this.#send(session, this.#usersWire(session.watching));
+  }
+
+  /** `people` (person ids) get `on`; `mics` (channel ids) are what everyone switched on for this event sees. */
+  #setUsers(session, msg) {
+    const event = eventId(msg.event);
+    if (!event) return this.#error(session, 'bad_message', 'event is required');
+    const people = personKeys(msg.people);
+    if (people.length > MAX_PEOPLE) return this.#error(session, 'too_many', `At most ${MAX_PEOPLE} people at once`);
+    if (people.length && typeof msg.on !== 'boolean') return this.#error(session, 'bad_message', 'on must be true or false');
+    const entry = this.events.get(event) ?? { mics: [], people: new Map(), at: 0 };
+    const changed = new Set(people);
+    // One change is one number, so a person under two ids does not end up with two answers.
+    const rev = this.#nextRev();
+    if (Array.isArray(msg.mics)) {
+      const mics = this.#clean(msg.mics.map(Number)).map(String);
+      if (mics.join() !== entry.mics.join()) {
+        entry.mics = mics;
+        // Everyone already set sees the new mics.
+        for (const [key, setting] of entry.people) {
+          entry.people.set(key, { on: setting.on, rev });
+          changed.add(key);
+        }
+      }
+    }
+    for (const key of people) entry.people.set(key, { on: msg.on, rev });
+    entry.at = Date.now();
+    this.events.delete(event);
+    this.events.set(event, entry); // newest last
+    while (this.events.size > MAX_EVENTS) this.events.delete(this.events.keys().next().value);
+    if (people.length) this.opts.log(`comms: ${session.name ?? session.personId} turned Comms banners ${msg.on ? 'on' : 'off'}`);
+    this.#save();
+    for (const s of this.sessions.values()) if (s.event === event && s.keys.some((k) => changed.has(k))) this.#sendBanner(s);
+    this.#usersChanged();
+  }
+
+  #setting({ event, keys }) {
+    const people = event ? this.events.get(event)?.people : null;
+    if (!people) return null;
+    return keys.map((k) => people.get(k)).filter(Boolean).sort((a, b) => b.rev - a.rev)[0] ?? null;
+  }
+
+  // Time-based so a rig that lost its file never hands out a number a device has already seen.
+  #nextRev() {
+    this.lastRev = Math.max(Date.now(), this.lastRev + 1);
+    return this.lastRev;
+  }
+
+  #sendBanner(session) {
+    const setting = this.#setting(session);
+    if (!setting || session.banner === null) return;
+    session.banner = setting.on;
+    this.#send(session, { type: 'banner', event: session.event, on: setting.on, mics: this.events.get(session.event).mics, rev: setting.rev });
+  }
+
+  #usersWire(event) {
+    const entry = this.events.get(event);
+    const users = [];
+    const seen = new Set();
+    // Someone on another event's chart is not here for this one; a device too old to say is.
+    for (const s of this.sessions.values()) {
+      if (!s.personId || (s.event && s.event !== event)) continue;
+      let user = users.find((u) => u.ids.some((k) => s.keys.includes(k)));
+      if (!user) users.push((user = { ids: [], name: null, connected: true, canSwitch: false, on: false }));
+      user.ids = [...new Set([...user.ids, ...s.keys])];
+      user.name = user.name ?? s.name;
+      if (s.event && s.banner !== null) {
+        user.canSwitch = true;
+        user.on = user.on || s.banner;
+      }
+      for (const key of s.keys) seen.add(key);
+    }
+    for (const user of users) user.on = this.#setting({ event, keys: user.ids })?.on ?? user.on;
+    for (const [key, setting] of entry?.people ?? []) {
+      if (!seen.has(key)) users.push({ ids: [key], name: null, connected: false, canSwitch: true, on: setting.on, rev: setting.rev });
+    }
+    return { type: 'users', event, mics: entry?.mics ?? [], users };
+  }
+
+  #usersChanged() {
+    for (const s of this.sessions.values()) if (s.watching) this.#send(s, this.#usersWire(s.watching));
+  }
+
+  #loadEvents(saved) {
+    if (!Array.isArray(saved)) return;
+    for (const e of saved.slice(-MAX_EVENTS)) {
+      const id = eventId(e?.id);
+      if (!id || !Array.isArray(e.people)) continue;
+      const people = new Map(e.people.filter((p) => typeof p?.id === 'string' && typeof p.on === 'boolean' && Number.isFinite(p.rev)).map((p) => [p.id, { on: p.on, rev: p.rev }]));
+      for (const p of people.values()) this.lastRev = Math.max(this.lastRev, p.rev);
+      this.events.set(id, { mics: Array.isArray(e.mics) ? e.mics.map(String) : [], people, at: e.at ?? 0 });
+    }
+  }
+
+  #eventsForFile() {
+    return [...this.events].map(([id, e]) => ({ id, at: e.at, mics: e.mics, people: [...e.people].map(([person, p]) => ({ id: person, ...p })) }));
   }
 
   #setChannels(session, msg) {
