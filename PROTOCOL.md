@@ -81,10 +81,13 @@ The words come from a speech engine on the rig's Mac ([Coms Log](https://github.
 
 | type | fields | notes |
 | --- | --- | --- |
-| `hello` | `personId` (required), `name`, `token` | Must be first. |
+| `hello` | `personId` (required), `name`, `token`, and for Users (0.10.0+) `ids`, `event`, `banner`, `bannerRev` | Must be first. `ids`: other ids the same person goes by. `event`: the event on screen. `banner`: whether this device's Comms banner is on; a device that leaves it out can't be switched. `bannerRev`: the `rev` of the last `banner` it applied for this event. |
 | `channels.set` | `inputs` (console input numbers) | The whole selection, for everyone on the rig. Anyone may send it. Unknown numbers are ignored; more than `maxChannels` is refused (`too_many`); refused with `console_offline` while the console is not connected. Saved on the rig (`comms.json` next to `config.json`). |
 | `note` | `text` | A typed line (up to 280 characters). Everyone gets it as a `line` of kind `note`. |
 | `megaphone.set` | `on`, `input` (console input number, with `on: true`) | The megaphone (0.8.0+): push one input and the sender's typed notes to every device. One at a time: refused with `megaphone_taken` while someone else holds it. `on: false` turns it off, from anyone. An input that is not being written out is switched on (`too_many` if there is no room). |
+| `banner.set` | `on` | The person used their own banner switch (0.10.0+). It wins over an earlier `users.set`. |
+| `users.watch` | `event` | Get `users` for this event now and whenever it changes (0.10.0+). |
+| `users.set` | `event`, `people` + `on`, `mics` (channel ids) | Turn people's banners on or off, and/or choose the mics those banners show, for one event (0.10.0+). Anyone may send it. People who aren't connected get it when they join. |
 
 ### Bridge → device
 
@@ -96,13 +99,16 @@ The words come from a speech engine on the rig's Mac ([Coms Log](https://github.
 | `talking` | `channels` (channel ids) | Inputs with someone talking right now; the line follows when they stop. |
 | `engine` | `engine` | The speech engine's state changed. |
 | `megaphone` | `megaphone` | The megaphone was turned on or off. `{ session, by, input }` or `null`. |
+| `banner` | `event`, `on`, `mics`, `rev` | This person's banner was set for this event (0.10.0+). Sent on a change and after `hello`. |
+| `users` | `event`, `mics`, `users` | `users[i]` is `{ ids, name, connected, canSwitch, on }` (0.10.0+). |
 | `error` | `code`, `message` | `not_signed_in`, `unauthorized`, `bad_json`, `bad_message`, `too_many`, `console_offline`, `megaphone_taken`. |
 
 - `inputs[i]` is `{ ch, name, color }`: a console input a device may switch on. `ch` is the one-based console input number (not the zero-based Mix index). Only inputs 1 to 64 are offered (Dante Virtual Soundcard carries 64 at 48 kHz). Empty while the console is offline.
 - `channels[i]` is `{ id, name, color, error }`: an input being transcribed. `id` is the console input number as a string. `error` is the engine's problem with that input (for example `no audio yet`) or `null`.
 - `groups` is reserved (always `[]` today).
-- `welcome.features` lists what this bridge supports beyond 0.7.0 (`megaphone`); `welcome.megaphone` is the current one or `null`.
+- `welcome.features` lists what this bridge supports beyond 0.7.0 (`megaphone`, `watch`, `users`); `welcome.megaphone` is the current one or `null`.
 - The megaphone: while it is on, `line`s from its `input` and typed notes from its holder carry `push: true`. A device shows a pushed line whatever the person chose to see (the app shows it over the chart reader even with the banner off). It ends when its holder's connection closes, when anyone sends `megaphone.set` with `on: false`, or when its input is switched off.
+- Users: settings are per event (the last 12 are kept in `comms.json`). Ids are compared without dashes and in lower case. On `hello`, if `bannerRev` is the current `rev` but `banner` differs, the person changed it while away and their choice is kept; otherwise the rig's setting is sent.
 - `line` is `{ id, ch, ts, dur, text, kind, author }`. `id` counts up on the bridge. `ch` is a channel `id`, or `note` for a typed line. `ts` is Unix seconds. `kind` is `voice` or `note`; `author` is set on notes.
 - `engine` is `{ state, message }` with `state` `ready`, `starting` (loading the speech model) or `failed` (`message` says why: Coms Log is not running, Dante Virtual Soundcard was not found, …).
 

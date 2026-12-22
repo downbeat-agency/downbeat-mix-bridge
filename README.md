@@ -94,7 +94,9 @@ From 0.7.1 the bridge installs and runs Coms Log by itself (`src/commsRunner.js`
 One-time on each rig Mac Mini:
 
 1. **Click Allow when macOS asks for the microphone.** That permission is what lets the engine hear Dante Virtual Soundcard, and only a person at the Mac can give it. (Not seen on a rig yet: the prompt may name "node" or "Coms Log".)
-2. In the Downbeat app: an event → Comms → the bell → **Channels**, and switch on the talkback channels (for example MD TB). Anyone can do this, and it applies to everyone on the rig.
+2. In the Downbeat app: an event → Comms → the gear → **Channels**, and switch on the talkback channels (for example MD TB). Anyone can do this, and it applies to everyone on the rig.
+
+From 0.10.0, **Users** (same page) turns each musician's Comms banner on or off for that event and picks the mics it shows, so nobody has to set up their own. It needs an app that has Users; settings are kept on the rig per event.
 
 A copy of Coms Log that someone opened by hand is left alone and used as is. `"comms": { "installEngine": false }` in `config.json` stops the bridge installing its own.
 
