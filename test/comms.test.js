@@ -177,7 +177,7 @@ test('the mix endpoint still works next to Comms, and other paths are refused', 
 
 /** A pretend Coms Log web API (the parts the bridge uses). */
 async function startComsLog({ devices = [{ key: 'Dante Virtual Soundcard|Core Audio', name: 'Dante Virtual Soundcard', hostapi: 'Core Audio', inputs: 64 }] } = {}) {
-  const fake = { token: 'tok-1', seq: 0, items: [], channels: [], settings: { prompt: 'old', model: 'base.en' }, engine: { state: 'ready', error: null }, levels: {}, posts: [], devices };
+  const fake = { token: 'tok-1', seq: 0, items: [], channels: [], settings: { prompt: 'old', model: 'base.en' }, engine: { state: 'ready', error: null }, levels: {}, posts: [], gates: [], devices };
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
     const json = (body, code = 200) => {
@@ -203,6 +203,16 @@ async function startComsLog({ devices = [{ key: 'Dante Virtual Soundcard|Core Au
         fake.posts.push(b);
         if (b.channels) fake.channels = b.channels;
         Object.assign(fake.settings, Object.fromEntries(Object.entries(b).filter(([k]) => k !== 'channels')));
+        json({ ok: true });
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/gate') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      return req.on('end', () => {
+        const b = JSON.parse(body);
+        fake.gates.push(b);
+        fake.channels.find((c) => c.id === b.ch).gate_db = b.gate_db;
         json({ ok: true });
       });
     }
@@ -673,5 +683,59 @@ test('a person known by two ids is one person, however the ids are written', asy
     assert.equal((await sax.next('banner')).on, false);
   } finally {
     await rig.close();
+  }
+});
+
+test('every device of one person follows, whichever id was switched or changed its mind offline', async () => {
+  const rig = await startRig();
+  try {
+    const prod = await rig.device({ personId: 'prod', name: 'Prod', event: EVENT, banner: false });
+    const phone = await rig.device(musician('a', 'Casey', { ids: ['alias'] }));
+    const ipad = await rig.device(musician('a', 'Casey'));
+    prod.send({ type: 'users.set', event: EVENT, people: ['alias'], on: true });
+    const { rev } = await phone.next('banner');
+    assert.equal((await ipad.next('banner')).on, true);
+
+    phone.close();
+    await sleep(30);
+    await rig.device(musician('a', 'Casey', { ids: ['alias'], banner: false, bannerRev: rev }));
+    assert.equal((await ipad.next('banner')).on, false);
+  } finally {
+    await rig.close();
+  }
+});
+
+test('the engine client lifts the gate over steady noise and puts it back, keeping hand-set gates', async () => {
+  const cl = await startComsLog();
+  // Input 36's gate was set by hand in Coms Log.
+  cl.channels = [{ id: '36', name: 'Prod.TB', device: 'x', channel: 36, gate_db: -52, enabled: true }];
+  const engine = new ComsLogEngine({ url: cl.url, pollMs: 20, retryMs: 20 });
+  const level = (id) => cl.channels.find((c) => c.id === id)?.gate_db;
+  try {
+    engine.setChannels([{ number: 33, name: 'MD TB' }, { number: 36, name: 'Prod.TB' }]);
+    engine.start();
+    await until(() => cl.channels.length === 2);
+    assert.deepEqual([level('33'), level('36')], [-45, -52]);
+    // Noise just under the gate: the gate moves up out of its way.
+    cl.levels = { 33: { level: -47, speaking: false, error: null }, 36: { level: -90, speaking: false, error: null } };
+    await until(() => level('33') > -45, 3000);
+    assert.ok(level('33') > -43 && level('33') < -38, `moved to ${level('33')}`);
+    assert.equal(level('36'), -52);
+
+    // The bridge restarts: a gate it moved is not taken for one set by hand.
+    engine.stop();
+    const next = new ComsLogEngine({ url: cl.url, pollMs: 20, retryMs: 20 });
+    try {
+      next.setChannels([{ number: 33, name: 'MD TB' }, { number: 36, name: 'Prod.TB' }]);
+      cl.levels[33].level = -90;
+      next.start();
+      await until(() => level('33') === -45, 9000);
+      assert.equal(level('36'), -52);
+    } finally {
+      next.stop();
+    }
+  } finally {
+    engine.stop();
+    await cl.close();
   }
 });
